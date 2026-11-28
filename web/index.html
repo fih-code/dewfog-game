@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dewfog: what have we really built?</title>
+<style>
+:root {
+  --bg: #091013;
+  --surface: #0f1a1e;
+  --surface-2: #13232a;
+  --line: #1f3439;
+  --ink: #dff0ec;        /* mist */
+  --ink-2: #a9c4bf;
+  --ink-3: #6f8a86;
+  --mint: #9fe8db;
+  --magenta: #d678c4;
+  --bar: #5fd3c0;        /* single-series marks */
+  --bad: #e66767;
+  --el-H: #199e70; --el-N: #3987e5; --el-O: #d95926; --el-C: #9085e9;   /* validated, dark surface */
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.6 var(--sans); min-height: 100vh; overflow-x: hidden;
+}
+
+/* drifting fog and dew */
+.fog { position: fixed; inset: -20%; pointer-events: none; z-index: 0; filter: blur(40px); opacity: .55; }
+.fog.a { background: radial-gradient(40% 30% at 20% 30%, #1d3d3a 0%, transparent 70%),
+                     radial-gradient(35% 25% at 80% 20%, #2a1f33 0%, transparent 70%);
+         animation: drift 60s ease-in-out infinite alternate; }
+.fog.b { background: radial-gradient(45% 30% at 70% 75%, #173430 0%, transparent 70%),
+                     radial-gradient(30% 25% at 15% 85%, #24182b 0%, transparent 70%);
+         animation: drift 80s ease-in-out infinite alternate-reverse; }
+@keyframes drift { from { transform: translate(-4%, -2%) scale(1); } to { transform: translate(4%, 3%) scale(1.08); } }
+.dew { position: fixed; inset: 0; pointer-events: none; z-index: 0;
+       background-image: radial-gradient(1px 1px at 12% 18%, #9fe8db88, transparent),
+         radial-gradient(1px 1px at 72% 12%, #dff0ec66, transparent), radial-gradient(1.5px 1.5px at 38% 64%, #d678c477, transparent),
+         radial-gradient(1px 1px at 88% 58%, #9fe8db66, transparent), radial-gradient(1px 1px at 22% 82%, #dff0ec55, transparent),
+         radial-gradient(1px 1px at 56% 36%, #9fe8db55, transparent), radial-gradient(1.5px 1.5px at 92% 88%, #9fe8db66, transparent); }
+@media (prefers-reduced-motion: reduce) { .fog { animation: none; } html { scroll-behavior: auto; } }
+
+.wrap { position: relative; z-index: 1; max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+
+header { display: flex; align-items: baseline; justify-content: space-between; gap: 24px; padding: 28px 0 0; flex-wrap: wrap; }
+.mark { font: 600 22px var(--serif); letter-spacing: .02em; color: var(--ink); text-decoration: none; }
+.mark span { color: var(--mint); }
+nav { display: flex; gap: 22px; flex-wrap: wrap; }
+nav a { color: var(--ink-2); text-decoration: none; font-size: 14px; border-bottom: 1px solid transparent; }
+nav a:hover, nav a:focus-visible { color: var(--mint); border-color: var(--mint); outline: none; }
+
+.hero { padding: 88px 0 40px; max-width: 760px; }
+.kicker { font: 13px var(--mono); color: var(--mint); letter-spacing: .08em; }
+h1 { font: 400 clamp(38px, 6vw, 64px)/1.05 var(--serif); margin: 14px 0 20px; letter-spacing: -.01em; }
+h1 em { font-style: italic; color: var(--mint); }
+.lede { color: var(--ink-2); font-size: 18px; max-width: 620px; margin: 0; }
+
+.drop {
+  margin-top: 36px; border: 1px dashed #2f5552; border-radius: 18px; padding: 28px;
+  background: linear-gradient(180deg, #0f1a1ecc, #0c1518cc); backdrop-filter: blur(4px);
+  display: flex; gap: 20px; align-items: center; flex-wrap: wrap; transition: border-color .2s, background .2s;
+}
+.drop.over { border-color: var(--mint); background: #12262599; }
+.drop p { margin: 0; color: var(--ink-2); flex: 1 1 260px; font-size: 15px; }
+.drop p b { color: var(--ink); font-weight: 600; }
+button {
+  font: 600 15px var(--sans); color: #06211d; background: var(--mint); border: 0; border-radius: 999px;
+  padding: 12px 22px; cursor: pointer; transition: transform .15s, box-shadow .2s;
+  box-shadow: 0 0 0 0 #9fe8db55;
+}
+button:hover { transform: translateY(-1px); box-shadow: 0 0 24px 2px #9fe8db44; }
+button:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+button.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+button.ghost:hover { border-color: var(--mint); box-shadow: none; }
+.status { width: 100%; font: 13px var(--mono); color: var(--ink-3); min-height: 20px; }
+.status.err { color: var(--bad); }
+.progress { width: 100%; height: 4px; border-radius: 4px; background: var(--surface-2); overflow: hidden; display: none; }
+.progress i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--mint), var(--magenta)); transition: width .2s; }
+
+section { padding: 56px 0 8px; scroll-margin-top: 16px; }
+h2 { font: 400 30px var(--serif); margin: 0 0 6px; }
+h2 + .sub { color: var(--ink-3); margin: 0 0 26px; font-size: 15px; max-width: 640px; }
+.empty-note { color: var(--ink-3); font-style: italic; }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
+.tile { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 20px 22px; }
+.tile .n { font: 400 44px/1.1 var(--serif); color: var(--ink); font-variant-numeric: tabular-nums; }
+.tile .l { color: var(--ink-2); font-size: 14px; margin-top: 6px; }
+.tile.lead { background: linear-gradient(160deg, #143029, var(--surface) 70%); border-color: #2a5049; }
+.tile.lead .n { color: var(--mint); }
+
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 24px; }
+.grid2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 14px; }
+@media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+.card h3 { font: 600 13px var(--mono); color: var(--ink-3); letter-spacing: .06em; margin: 0 0 18px; }
+
+/* molecule bars (one series: no legend, the title names it) */
+.hbar { display: grid; grid-template-columns: 150px 1fr 56px; align-items: center; gap: 12px; padding: 7px 0; cursor: default; }
+.hbar .name { font-size: 15px; }
+.hbar .name small { color: var(--ink-3); font: 12px var(--mono); margin-left: 6px; }
+.hbar .track { height: 14px; position: relative; }
+.hbar .fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--bar); border-radius: 0 4px 4px 0; min-width: 2px; transition: width .6s cubic-bezier(.2,.8,.2,1); }
+.hbar .v { text-align: right; font: 15px var(--mono); color: var(--ink); font-variant-numeric: tabular-nums; }
+.hbar:hover .fill { filter: brightness(1.15); }
+
+/* element mix: one stacked bar, 2px surface gaps, legend + direct labels */
+.mix { display: flex; height: 26px; gap: 2px; margin: 6px 0 14px; }
+.mix div { height: 100%; min-width: 3px; transition: flex-grow .6s; }
+.mix div:first-child { border-radius: 4px 0 0 4px; }
+.mix div:last-child { border-radius: 0 4px 4px 0; }
+.legend { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px 18px; }
+.legend .it { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--ink-2); }
+.legend .sw { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+.legend .it b { color: var(--ink); font: 600 15px var(--mono); margin-left: auto; font-variant-numeric: tabular-nums; }
+
+/* games over time */
+.time { display: flex; align-items: flex-end; gap: 2px; height: 140px; border-bottom: 1px solid var(--line); padding-top: 8px; }
+.time .col { flex: 1; display: flex; align-items: flex-end; height: 100%; cursor: default; }
+.time .col i { display: block; width: 100%; background: var(--bar); border-radius: 4px 4px 0 0; min-height: 2px; }
+.time .col.zero i { background: var(--surface-2); }
+.time .col:hover i { filter: brightness(1.2); }
+.axis { display: flex; justify-content: space-between; font: 12px var(--mono); color: var(--ink-3); margin-top: 6px; }
+
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th { text-align: left; font: 600 12px var(--mono); color: var(--ink-3); letter-spacing: .05em; padding: 10px 12px; border-bottom: 1px solid var(--line); cursor: pointer; user-select: none; white-space: nowrap; }
+th:hover { color: var(--mint); }
+td { padding: 10px 12px; border-bottom: 1px solid #16262b; color: var(--ink-2); vertical-align: top; }
+td.num { font-family: var(--mono); text-align: right; color: var(--ink); font-variant-numeric: tabular-nums; }
+th.num { text-align: right; }
+tr:hover td { background: #0f1e22; }
+.mono { font-family: var(--mono); font-size: 13px; }
+.pill { display: inline-block; font: 12px var(--mono); padding: 2px 8px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); margin: 0 4px 4px 0; }
+.tablewrap { overflow-x: auto; }
+
+.reject { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; padding: 12px 0; border-bottom: 1px solid #16262b; }
+.reject .x { color: var(--bad); font: 600 14px var(--mono); }
+.reject .x.dup { color: var(--ink-3); }
+.reject .f { font: 14px var(--mono); color: var(--ink); word-break: break-all; }
+.reject .r { grid-column: 2; color: var(--ink-3); font-size: 14px; }
+
+footer { padding: 72px 0 48px; color: var(--ink-3); font-size: 14px; }
+footer .motto { font: italic 20px var(--serif); color: var(--ink-2); margin-bottom: 8px; }
+
+.tip { position: fixed; z-index: 10; pointer-events: none; background: #0a1417f2; border: 1px solid #2a4a47; border-radius: 10px;
+       padding: 8px 12px; font-size: 13px; color: var(--ink); box-shadow: 0 8px 24px #0008; opacity: 0; transition: opacity .1s; max-width: 260px; }
+.tip b { font-family: var(--mono); }
+.hidden { display: none !important; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+</style>
+</head>
+<body>
+<div class="fog a"></div><div class="fog b"></div><div class="dew"></div>
+
+<div class="wrap">
+  <header>
+    <a class="mark" href="#top">dew<span>fog</span></a>
+    <nav aria-label="sections">
+      <a href="#count">the count</a>
+      <a href="#molecules">the molecules</a>
+      <a href="#atoms">the atoms</a>
+      <a href="#games">the games</a>
+      <a href="#rejects">the rejects</a>
+    </nav>
+  </header>
+
+  <div class="hero" id="top">
+    <div class="kicker">verified exports · build an earth</div>
+    <h1>what have we <em>really</em> built?</h1>
+    <p class="lede">every .dewfog file holds a whole game: the world, and every move every player made.
+      we play each one again, step by step. if the replay doesn't make exactly what the file claims, it doesn't count.</p>
+
+    <div class="drop" id="drop">
+      <p><b>point to a folder of exports</b> or drop .dewfog files here. they are checked on this computer and never uploaded anywhere.</p>
+      <button id="pickDir">choose folder</button>
+      <button class="ghost" id="pickFiles">choose files</button>
+      <input type="file" id="dirInput" webkitdirectory multiple class="hidden">
+      <input type="file" id="fileInput" accept=".dewfog" multiple class="hidden">
+      <div class="progress" id="progress"><i></i></div>
+      <div class="status" id="status" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+
+  <section id="count">
+    <h2>the count</h2>
+    <p class="sub">only verified games, each counted once. a game saved again later keeps its id, so only its furthest save counts.</p>
+    <div class="tiles">
+      <div class="tile lead"><div class="n" id="tMol">0</div><div class="l">molecules built</div></div>
+      <div class="tile"><div class="n" id="tAtoms">0</div><div class="l">atoms built</div></div>
+      <div class="tile"><div class="n" id="tParticles">0</div><div class="l">particles fetched into them</div></div>
+      <div class="tile"><div class="n" id="tGames">0</div><div class="l">verified games</div></div>
+      <div class="tile"><div class="n" id="tTime">0</div><div class="l">hours of building</div></div>
+    </div>
+  </section>
+
+  <section id="molecules">
+    <h2>the molecules</h2>
+    <p class="sub">raw materials for a world. water to drink, oxygen to breathe, carbon dioxide for plants.</p>
+    <div class="grid2">
+      <div class="card"><h3>molecules built, by kind</h3><div id="molBars"></div></div>
+      <div class="card"><h3>verified games per day</h3><div id="timeChart"></div></div>
+    </div>
+  </section>
+
+  <section id="atoms">
+    <h2>the atoms</h2>
+    <p class="sub">every atom is real particle counts: hydrogen is 1 proton and 1 electron; oxygen is 8 protons, 8 neutrons and 8 electrons.</p>
+    <div class="card"><h3>the mix of atoms</h3><div class="mix" id="mix" role="img" aria-label="atoms by element"></div><div class="legend" id="legend"></div></div>
+  </section>
+
+  <section id="games">
+    <h2>the games</h2>
+    <p class="sub">each verified game, once. click a heading to sort.</p>
+    <div class="card tablewrap"><table id="gamesTable">
+      <thead><tr>
+        <th data-k="created">when</th><th data-k="players" class="num">players</th><th data-k="seconds" class="num">minutes</th>
+        <th data-k="mol" class="num">molecules</th><th data-k="atoms" class="num">atoms</th><th data-k="made">made</th><th data-k="game_id">game</th>
+      </tr></thead><tbody></tbody></table>
+      <p class="empty-note" id="gamesEmpty">no games yet. choose a folder above.</p>
+    </div>
+  </section>
+
+  <section id="rejects">
+    <h2>the rejects</h2>
+    <p class="sub">files that didn't make the cut, and why. made with other rules? keep the checker for those rules to count them.</p>
+    <div class="card"><div id="rejectList"></div><p class="empty-note" id="rejectEmpty">nothing rejected.</p></div>
+  </section>
+
+  <footer>
+    <div class="motto">every file gets played again. not every one makes the cut.</div>
+    checked with dewfog-verify on this computer · <span id="rulesNote"></span>
+  </footer>
+</div>
+<div class="tip" id="tip" role="tooltip"></div>
+
+<script>
+"use strict";
+const MOLECULES = [
+  { name: "Water", f: "H2O", bonds: 2 }, { name: "Methane", f: "CH4", bonds: 4 }, { name: "Ammonia", f: "NH3", bonds: 3 },
+  { name: "Oxygen", f: "O2", bonds: 1 }, { name: "Carbon dioxide", f: "CO2", bonds: 2 },
+];
+/* stack order H, N, O, C keeps neighbouring colours far apart (validated) */
+const ELEMENTS = [
+  { s: "H", name: "hydrogen", p: 1, n: 0, e: 1 }, { s: "N", name: "nitrogen", p: 7, n: 7, e: 7 },
+  { s: "O", name: "oxygen", p: 8, n: 8, e: 8 },   { s: "C", name: "carbon", p: 6, n: 6, e: 6 },
+];
+const $ = id => document.getElementById(id);
+const fmt = n => n.toLocaleString("en-US");
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+
+let results = [];          // one per file: the checker's answer
+let sortKey = "created", sortDir = -1;
+
+/* ---------- loading and checking ---------- */
+async function hello() {
+  if (location.protocol === "file:") return setStatus("open this page through the checker: python3 web/serve.py", true);
+  try {
+    const r = await (await fetch("/api/hello")).json();
+    setStatus(r.checker ? "checker ready." : "the checker is missing: run make verify, then restart serve.py", !r.checker);
+  } catch { setStatus("can't reach the checker. start it with: python3 web/serve.py", true); }
+}
+function setStatus(text, err) { const s = $("status"); s.textContent = text; s.classList.toggle("err", !!err); }
+
+async function checkFiles(files) {
+  files = files.filter(f => f.name.toLowerCase().endsWith(".dewfog"));
+  if (!files.length) return setStatus("no .dewfog files there.", true);
+  results = [];
+  const bar = $("progress"); bar.style.display = "block";
+  let done = 0, next = 0;
+  const one = async () => {
+    while (next < files.length) {
+      const f = files[next++];
+      let res;
+      try {
+        const r = await fetch("/api/verify", { method: "POST", body: f,
+          headers: { "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(f.name) } });
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        res = await r.json();
+      } catch { res = { valid: false, unchecked: true }; }   /* not a verdict on the file */
+      res.file = f.webkitRelativePath || f.name;
+      results.push(res);
+      done++;
+      bar.firstElementChild.style.width = (100 * done / files.length) + "%";
+      setStatus(`playing games again… ${done} of ${files.length}`);
+      render();
+    }
+  };
+  await Promise.all([one(), one(), one()]);
+  const ok = results.filter(r => r.valid).length, unchecked = results.filter(r => r.unchecked).length;
+  if (unchecked) {
+    setStatus(`${unchecked} file${unchecked === 1 ? "" : "s"} couldn't be checked: the checker isn't answering. ` +
+              `start it with "make stats" and open http://127.0.0.1:8137`, true);
+  } else {
+    setStatus(`${files.length} file${files.length === 1 ? "" : "s"} checked: ${ok} verified, ${files.length - ok} rejected.`);
+  }
+  setTimeout(() => bar.style.display = "none", 800);
+}
+
+/* folders dropped onto the page: walk them */
+async function entryFiles(entry) {
+  if (entry.isFile) return new Promise(res => entry.file(f => res([f]), () => res([])));
+  if (!entry.isDirectory) return [];
+  const reader = entry.createReader(), out = [];
+  for (;;) {
+    const batch = await new Promise(res => reader.readEntries(res, () => res([])));
+    if (!batch.length) break;
+    for (const e of batch) out.push(...await entryFiles(e));
+  }
+  return out;
+}
+
+$("pickDir").onclick = () => $("dirInput").click();
+$("pickFiles").onclick = () => $("fileInput").click();
+$("dirInput").onchange = e => checkFiles([...e.target.files]);
+$("fileInput").onchange = e => checkFiles([...e.target.files]);
+const drop = $("drop");
+["dragenter", "dragover"].forEach(t => document.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(t => document.addEventListener(t, e => { e.preventDefault(); if (t === "drop" || !e.relatedTarget) drop.classList.remove("over"); }));
+document.addEventListener("drop", async e => {
+  const items = [...(e.dataTransfer.items || [])].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  const files = items.length ? (await Promise.all(items.map(entryFiles))).flat() : [...e.dataTransfer.files];
+  checkFiles(files);
+});
+
+/* ---------- adding up ---------- */
+const molTotal = r => MOLECULES.reduce((a, m) => a + (r.molecules[m.name] || 0), 0);
+const atomTotal = r => ELEMENTS.reduce((a, x) => a + (r.atoms[x.s] || 0), 0);
+
+function games() {
+  /* same game id: keep the save that got furthest */
+  const best = new Map();
+  for (const r of results.filter(r => r.valid)) {
+    const k = r.game_id, cur = best.get(k);
+    const score = r2 => molTotal(r2) * 1e6 + atomTotal(r2) * 1e3 + r2.seconds / 1e4;
+    if (!cur || score(r) > score(cur)) best.set(k, r);
+  }
+  return [...best.values()];
+}
+
+function animateNumber(node, to, decimals = 0) {
+  const from = parseFloat(node.dataset.v || "0"), t0 = performance.now(), dur = 700;
+  node.dataset.v = to;
+  const step = now => {
+    const k = Math.min(1, (now - t0) / dur), v = from + (to - from) * (1 - Math.pow(1 - k, 3));
+    node.textContent = decimals ? v.toFixed(decimals) : fmt(Math.round(v));
+    if (k < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+/* ---------- tooltip ---------- */
+const tip = $("tip");
+function hoverTip(node, html) {
+  node.addEventListener("mousemove", e => {
+    tip.innerHTML = html(); tip.style.opacity = 1;
+    const x = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8);
+    tip.style.left = x + "px"; tip.style.top = (e.clientY + 14) + "px";
+  });
+  node.addEventListener("mouseleave", () => tip.style.opacity = 0);
+}
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+/* ---------- drawing ---------- */
+function render() {
+  const g = games();
+  const mol = {}, atoms = {};
+  MOLECULES.forEach(m => mol[m.name] = 0);
+  ELEMENTS.forEach(x => atoms[x.s] = 0);
+  let seconds = 0;
+  for (const r of g) {
+    MOLECULES.forEach(m => mol[m.name] += r.molecules[m.name] || 0);
+    ELEMENTS.forEach(x => atoms[x.s] += r.atoms[x.s] || 0);
+    seconds += r.seconds;
+  }
+  const molSum = Object.values(mol).reduce((a, b) => a + b, 0);
+  const atomSum = Object.values(atoms).reduce((a, b) => a + b, 0);
+  const particles = ELEMENTS.reduce((a, x) => a + atoms[x.s] * (x.p + x.n + x.e), 0)
+                  + MOLECULES.reduce((a, m) => a + mol[m.name] * m.bonds, 0);   /* + photons for the bonds */
+
+  animateNumber($("tMol"), molSum);
+  animateNumber($("tAtoms"), atomSum);
+  animateNumber($("tParticles"), particles);
+  animateNumber($("tGames"), g.length);
+  animateNumber($("tTime"), seconds / 3600, 1);
+
+  /* molecules: one series, one hue */
+  const bars = $("molBars"); bars.replaceChildren();
+  const maxMol = Math.max(1, ...Object.values(mol));
+  for (const m of MOLECULES) {
+    const row = el("div", "hbar");
+    const name = el("div", "name", m.name.toLowerCase()); name.append(el("small", null, m.f));
+    const track = el("div", "track"), fill = el("div", "fill");
+    fill.style.width = (100 * mol[m.name] / maxMol) + "%";
+    track.append(fill);
+    row.append(name, track, el("div", "v", fmt(mol[m.name])));
+    hoverTip(row, () => `<b>${fmt(mol[m.name])}</b> ${esc(m.name.toLowerCase())} (${m.f})<br>` +
+      `${molSum ? Math.round(100 * mol[m.name] / molSum) : 0}% of all molecules`);
+    bars.append(row);
+  }
+
+  /* atoms: stacked mix + legend */
+  const mix = $("mix"), legend = $("legend");
+  mix.replaceChildren(); legend.replaceChildren();
+  for (const x of ELEMENTS) {
+    const seg = el("div");
+    seg.style.background = `var(--el-${x.s})`;
+    seg.style.flexGrow = atomSum ? atoms[x.s] : 1;
+    if (atomSum && !atoms[x.s]) seg.style.display = "none";
+    hoverTip(seg, () => `<b>${fmt(atoms[x.s])}</b> ${x.name} atom${atoms[x.s] === 1 ? "" : "s"}<br>` +
+      `${atomSum ? Math.round(100 * atoms[x.s] / atomSum) : 0}% · each is ${x.p}p ${x.n}n ${x.e}e`);
+    mix.append(seg);
+    const it = el("div", "it"), sw = el("span", "sw");
+    sw.style.background = `var(--el-${x.s})`;
+    it.append(sw, el("span", null, `${x.name} (${x.s})`), el("b", null, fmt(atoms[x.s])));
+    legend.append(it);
+  }
+  mix.setAttribute("aria-label", "atoms by element: " + ELEMENTS.map(x => `${x.name} ${atoms[x.s]}`).join(", "));
+
+  drawTime(g);
+  drawTable(g);
+  drawRejects();
+  const rules = [...new Set(g.map(r => r.rules))];
+  $("rulesNote").textContent = rules.length ? `rules ${rules.join(", ")}` : "";
+}
+
+function drawTime(g) {
+  const box = $("timeChart"); box.replaceChildren();
+  if (!g.length) { box.append(el("p", "empty-note", "nothing to show yet.")); return; }
+  const day = t => Math.floor(t / 86400);
+  const days = g.map(r => day(r.created));
+  let lo = Math.min(...days), hi = Math.max(...days);
+  if (hi - lo > 89) lo = hi - 89;   /* the last 90 days */
+  lo = Math.min(lo, hi - 6);        /* at least a week, so one day isn't a wall */
+  const counts = new Map();
+  days.forEach(d => { if (d >= lo) counts.set(d, (counts.get(d) || 0) + 1); });
+  const max = Math.max(1, ...counts.values());
+  const chart = el("div", "time");
+  const date = d => new Date(d * 86400000).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+  for (let d = lo; d <= hi; d++) {
+    const c = counts.get(d) || 0, col = el("div", "col" + (c ? "" : " zero")), bar = el("i");
+    bar.style.height = c ? (100 * c / max) + "%" : "2px";
+    col.append(bar);
+    hoverTip(col, () => `<b>${c}</b> game${c === 1 ? "" : "s"} · ${date(d)}`);
+    chart.append(col);
+  }
+  const axis = el("div", "axis");
+  axis.append(el("span", null, date(lo)), el("span", null, `most in a day: ${max}`), el("span", null, date(hi)));
+  box.append(chart, axis);
+}
+
+function drawTable(g) {
+  const body = document.querySelector("#gamesTable tbody");
+  body.replaceChildren();
+  $("gamesEmpty").classList.toggle("hidden", g.length > 0);
+  const val = (r, k) => k === "mol" ? molTotal(r) : k === "atoms" ? atomTotal(r) : k === "made" ? molTotal(r) : r[k];
+  const rows = [...g].sort((a, b) => {
+    const x = val(a, sortKey), y = val(b, sortKey);
+    return (x > y ? 1 : x < y ? -1 : 0) * sortDir;
+  });
+  for (const r of rows) {
+    const tr = el("tr");
+    tr.append(el("td", null, new Date(r.created * 1000).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })));
+    tr.append(el("td", "num", r.players), el("td", "num", (r.seconds / 60).toFixed(1)),
+              el("td", "num", fmt(molTotal(r))), el("td", "num", fmt(atomTotal(r))));
+    const made = el("td");
+    MOLECULES.forEach(m => { const n = r.molecules[m.name]; if (n) made.append(el("span", "pill", `${n}× ${m.f}`)); });
+    if (!made.childNodes.length) made.append(el("span", "pill", "atoms only"));
+    const id = el("td", "mono", r.game_id.slice(0, 8));
+    id.title = `${r.game_id}\nfile: ${r.file}\nrules: ${r.rules}\nworld: ${r.seed}`;
+    tr.append(made, id);
+    body.append(tr);
+  }
+}
+document.querySelectorAll("#gamesTable th").forEach(th => th.onclick = () => {
+  const k = th.dataset.k;
+  sortDir = sortKey === k ? -sortDir : -1; sortKey = k;
+  drawTable(games());
+});
+
+function drawRejects() {
+  const list = $("rejectList"); list.replaceChildren();
+  const bad = results.filter(r => !r.valid && !r.unchecked);
+  const valid = results.filter(r => r.valid), kept = new Set(games());
+  const dupes = valid.filter(r => !kept.has(r));
+  for (const r of bad) {
+    const row = el("div", "reject");
+    row.append(el("span", "x", "✕"), el("span", "f", r.file), el("span", "r", r.reason));
+    list.append(row);
+  }
+  for (const r of dupes) {
+    const row = el("div", "reject");
+    row.append(el("span", "x dup", "="), el("span", "f", r.file), el("span", "r", `an earlier save of game ${r.game_id.slice(0, 8)}; its furthest save is counted instead.`));
+    list.append(row);
+  }
+  $("rejectEmpty").classList.toggle("hidden", bad.length + dupes.length > 0);
+}
+
+hello();
+render();
+</script>
+</body>
+</html>

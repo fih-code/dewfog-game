@@ -1,0 +1,14 @@
+# Built by make (all can be rebuilt from the source)
+build/
+/game
+/dewfog-server
+/dewfog-verify
+
+# Your own saved games: personal play data, not source
+exports/
+*.dewfog.part
+
+__pycache__/
+
+# Kept on purpose: checkers/ holds one dewfog-verify per rules version, so old
+# exports can still be checked after the rules change. Don't ignore it.

@@ -1,0 +1,600 @@
+#include "sim.h"
+#include "characters.h"
+#include "slime.h"
+#include "raymath.h"
+#include "dmath.h"
+#include "replay.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define FUZZY_AFTER    10   /* particles zapped before superposition shows up */
+#define ENTANGLE_AFTER 20   /* ...and before entangled pairs do */
+#define PAIR_APART     260.0f
+
+static void Emit(Sim *s, SimEventType type, int player, Vector2 pos, int a, int b, int c)
+{
+    if (s->eventCount < MAX_EVENTS)
+        s->events[s->eventCount++] = (SimEvent){ type, player, pos, a, b, c };
+}
+
+static bool BodyFits(const Sim *s, Vector2 at);
+static Vector2 RespawnPoint(const Sim *s, int who);
+
+void SimInit(Sim *s, World *w)
+{
+    memset(s, 0, sizeof *s);
+    s->world = w;
+    s->spawn = WorldFindSpawn(w);
+    s->rng = w->seed ^ 0x9e3779b9u;   /* the same world always gets the same dice */
+}
+
+int SimAddPlayer(Sim *s, int character)
+{
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        if (s->players[i].active) continue;
+        /* first player on the spawn point; others beside it if their whole body fits */
+        static const Vector2 OFFSET[MAX_PLAYERS] = { { 0, 0 }, { 26, 0 }, { -26, 0 }, { 0, 26 } };
+        Vector2 at = Vector2Add(s->spawn, OFFSET[i]);
+        if (!BodyFits(s, at)) at = s->spawn;
+        for (int k = 0; k < MAX_PLAYERS; k++)   /* joining a game in progress: appear beside a friend */
+            if (s->players[k].active && s->players[k].e.alive) { at = RespawnPoint(s, i); break; }
+        s->players[i] = (SimPlayer){ .active = true, .character = character, .e = PlayerCreate(at, character) };
+        if (s->rec) ReplayRecAdd(s->rec, i, character);
+        return i;
+    }
+    return -1;
+}
+
+void SimRemovePlayer(Sim *s, int player)
+{
+    if (player < 0 || player >= MAX_PLAYERS || !s->players[player].active) return;
+    s->players[player].active = false;
+    if (s->rec) ReplayRecRemove(s->rec, player);
+}
+
+void SimStartMolecule(Sim *s, int molecule)
+{
+    LabStart(&s->lab, molecule);
+    s->building = true;
+    if (s->rec) ReplayRecStart(s->rec, molecule);
+}
+
+int SimCollectionCount(const Sim *s)
+{
+    int n = 0;
+    for (int i = 0; i < MOLECULE_COUNT; i++) n += s->made[i] > 0;
+    return n;
+}
+
+/* Nearest active player to `pos`, preferring ones still standing. NULL if none. */
+static const Entity *NearestPlayer(const Sim *s, Vector2 pos, float *distOut)
+{
+    const Entity *best = NULL;
+    float bestD = 1e30f;
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        const SimPlayer *sp = &s->players[i];
+        if (!sp->active) continue;
+        float d = Vector2Distance(sp->e.pos, pos) + (sp->e.alive ? 0 : 1e6f);
+        if (d < bestD) { bestD = d; best = &sp->e; }
+    }
+    if (distOut) *distOut = best ? Vector2Distance(best->pos, pos) : 1e30f;
+    return best;
+}
+
+/* ---------- spawning ---------- */
+
+/* Which particles live where: percentage weights per tile type. */
+static ParticleType PickParticle(Sim *s, Tile t)
+{
+    static const struct { Tile tile; ParticleType type; int weight; } TABLE[] = {
+        { T_REGOLITH, P_PROTON, 40 }, { T_REGOLITH, P_QUARK,   25 }, { T_REGOLITH, P_ELECTRON, 25 }, { T_REGOLITH, P_NEUTRINO, 10 },
+        { T_CRYSTAL,  P_GLUON,  45 }, { T_CRYSTAL,  P_NEUTRON, 45 }, { T_CRYSTAL,  P_NEUTRINO, 10 },
+        { T_DUST,     P_PHOTON, 60 }, { T_DUST,     P_ELECTRON, 30 }, { T_DUST,    P_NEUTRINO, 10 },
+    };
+    int roll = DRandInt(&s->rng, 100);
+    for (size_t i = 0; i < sizeof TABLE / sizeof TABLE[0]; i++) {
+        if (TABLE[i].tile != t) continue;
+        if (roll < TABLE[i].weight) return TABLE[i].type;
+        roll -= TABLE[i].weight;
+    }
+    return P_PROTON;
+}
+
+/* Once the team has warmed up, some electrons and photons arrive in superposition. */
+static bool SpawnFuzzy(Sim *s, ParticleType type)
+{
+    if (s->zapped < FUZZY_AFTER) return false;
+    if (type == P_ELECTRON) return DRandInt(&s->rng, 100) < 40;
+    if (type == P_PHOTON)   return DRandInt(&s->rng, 100) < 25;
+    return false;
+}
+
+static int SpawnOne(Sim *s, ParticleType type, Vector2 p)
+{
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        if (s->enemies[i].alive) continue;
+        s->enemies[i] = EnemyCreate(type, p, &s->rng);
+        s->enemies[i].fuzzy = SpawnFuzzy(s, type);
+        return i;
+    }
+    return -1;
+}
+
+/* Two electrons a little way apart, sharing one undecided spin. */
+static bool SpawnPair(Sim *s, Vector2 p)
+{
+    for (int tries = 0; tries < 8; tries++) {
+        float ang = DRandInt(&s->rng, 628) / 100.0f;
+        Vector2 q = Vector2Add(p, (Vector2){ DCos(ang) * PAIR_APART, DSin(ang) * PAIR_APART });
+        if (WorldSolidAt(s->world, q.x, q.y)) continue;
+        int a = SpawnOne(s, P_ELECTRON, p);
+        if (a < 0) return false;
+        int b = SpawnOne(s, P_ELECTRON, q);
+        if (b < 0) { s->enemies[a].alive = false; return false; }
+        s->enemies[a].fuzzy = s->enemies[b].fuzzy = false;
+        s->enemies[a].partner = b;
+        s->enemies[b].partner = a;
+        return true;
+    }
+    return false;
+}
+
+static Entity *Partner(Sim *s, const Entity *e)
+{
+    if (e->partner < 0 || e->partner >= MAX_ENEMIES) return NULL;
+    Entity *o = &s->enemies[e->partner];
+    return o->alive && o->partner == (int)(e - s->enemies) ? o : NULL;
+}
+
+/* Measuring one half decides both: a coin flip here, the opposite there. */
+static void Measure(Sim *s, Entity *e, int who)
+{
+    Entity *o = Partner(s, e);
+    e->partner = -1;
+    if (!o) return;
+    e->spin = DRandInt(&s->rng, 2) ? 1 : -1;
+    o->spin = -e->spin;
+    o->partner = -1;
+    o->pairBonus = true;
+    Emit(s, EV_MEASURE, who, e->pos, e->spin, (int)(o - s->enemies), 0);
+}
+
+static void SpawnParticles(Sim *s, float dt)
+{
+    s->spawnTimer -= dt;
+    if (s->spawnTimer > 0) return;
+    s->spawnTimer = 1.2f;
+
+    /* pick a random player, then a spot just outside their view */
+    int ids[MAX_PLAYERS], n = 0;
+    for (int i = 0; i < MAX_PLAYERS; i++) if (s->players[i].active) ids[n++] = i;
+    if (n == 0) return;
+    Vector2 around = s->players[ids[DRandInt(&s->rng, n)]].e.pos;
+
+    float ang = DRandInt(&s->rng, 628) / 100.0f;
+    float dist = 520.0f + DRandInt(&s->rng, 300);
+    Vector2 p = Vector2Add(around, (Vector2){ DCos(ang) * dist, DSin(ang) * dist });
+    Tile t = WorldTileAt(s->world, (int)(p.x / TILE), (int)(p.y / TILE));
+    if (TileSolid(t)) return;
+
+    ParticleType type = PickParticle(s, t);
+    if (DRandInt(&s->rng, 2) == 0) {   /* half the time, spawn something the molecule still needs */
+        static const ParticleType PARTS[] = { P_PROTON, P_NEUTRON, P_ELECTRON, P_PHOTON };
+        ParticleType need[4];
+        int k = 0;
+        for (int i = 0; i < 4; i++) if (LabNeed(&s->lab, PARTS[i]) > 0) need[k++] = PARTS[i];
+        if (k > 0) type = need[DRandInt(&s->rng, k)];
+    }
+    if (type == P_ELECTRON && s->zapped >= ENTANGLE_AFTER && DRandInt(&s->rng, 100) < 30 && SpawnPair(s, p)) {
+        /* an entangled pair */
+    } else if (type == P_QUARK) {   /* quarks are confined: always a trio */
+        for (int k = 0; k < 3; k++) {
+            Vector2 q = Vector2Add(p, (Vector2){ DCos(k * 2.09f) * 22, DSin(k * 2.09f) * 22 });
+            if (!WorldSolidAt(s->world, q.x, q.y)) SpawnOne(s, P_QUARK, q);
+        }
+    } else {
+        SpawnOne(s, type, p);
+    }
+}
+
+/* ---------- zapping and building ---------- */
+
+/* The part the current step needs most (used by quarks and neutrinos). */
+static ParticleType MostNeeded(const Lab *lab, bool nucleusOnly)
+{
+    ParticleType best = P_PROTON;
+    if (LabNeed(lab, P_NEUTRON) > LabNeed(lab, best)) best = P_NEUTRON;
+    if (!nucleusOnly) {
+        if (LabNeed(lab, P_ELECTRON) > LabNeed(lab, best)) best = P_ELECTRON;
+        if (LabNeed(lab, P_PHOTON)   > LabNeed(lab, best)) best = P_PHOTON;
+    }
+    return best;
+}
+
+/* A fetched particle arrives at `pos`: count it and build what we can. */
+static void Zap(Sim *s, ParticleType type, bool pairBonus, Vector2 pos, int owner)
+{
+    Entity *p = &s->players[owner].e;
+    int gift = -1;
+    s->zapped++;
+
+    switch (type) {
+    case P_PROTON: case P_NEUTRON: case P_ELECTRON: case P_PHOTON:
+        gift = type;
+        break;
+    case P_QUARK:
+        if (++s->quarks >= 3) { s->quarks = 0; gift = MostNeeded(&s->lab, true); }
+        break;
+    case P_GLUON:
+        if (p->hp < p->maxHp) p->hp++;
+        break;
+    case P_NEUTRINO:
+        gift = MostNeeded(&s->lab, false);
+        break;
+    default: break;
+    }
+    if (gift >= 0) s->lab.parts[gift]++;
+    Emit(s, EV_ZAP, owner, pos, type, gift, s->quarks);
+    if (pairBonus) {   /* both halves of an entangled pair: a bonus part */
+        int bonus = MostNeeded(&s->lab, false);
+        s->lab.parts[bonus]++;
+        Emit(s, EV_PAIR, owner, pos, bonus, 0, 0);
+    }
+
+    for (;;) {
+        LabEvent ev = LabTryBuild(&s->lab);
+        if (ev == LAB_NOTHING) break;
+        if (ev == LAB_ATOM) {
+            Element made = MOLECULES[s->lab.molecule].atoms[s->lab.built - 1];
+            s->atomsMade[made]++;
+            Emit(s, EV_ATOM, owner, p->pos, made, 0, 0);
+        } else {
+            s->made[s->lab.molecule]++;
+            s->building = false;
+            Emit(s, EV_MOLECULE, owner, p->pos, s->lab.molecule, SimCollectionCount(s), 0);
+        }
+    }
+}
+
+/* ---------- players ---------- */
+
+static bool BodyFits(const Sim *s, Vector2 at)
+{
+    for (int c = 0; c < 4; c++)
+        if (WorldSolidAt(s->world, at.x + (c % 2 ? 13 : -13), at.y + (c / 2 ? 13 : -13))) return false;
+    return true;
+}
+
+/* Come back next to the nearest friend who is still playing, so teams stay
+   together; with nobody else around, use the shared spawn point. */
+static Vector2 RespawnPoint(const Sim *s, int who)
+{
+    const Vector2 me = s->players[who].e.pos;
+    const Entity *friend = NULL;
+    float bestD = 1e30f;
+    for (int k = 0; k < MAX_PLAYERS; k++) {
+        const SimPlayer *o = &s->players[k];
+        if (k == who || !o->active || !o->e.alive) continue;
+        float d = Vector2Distance(o->e.pos, me);
+        if (d < bestD) { bestD = d; friend = &o->e; }
+    }
+    if (friend) {
+        static const Vector2 OFFSET[] = { { 30, 0 }, { -30, 0 }, { 0, 30 }, { 0, -30 },
+                                          { 30, 30 }, { -30, 30 }, { 30, -30 }, { -30, -30 } };
+        for (size_t k = 0; k < sizeof OFFSET / sizeof OFFSET[0]; k++) {
+            Vector2 at = Vector2Add(friend->pos, OFFSET[k]);
+            if (BodyFits(s, at)) return at;
+        }
+    }
+    return s->spawn;
+}
+
+/* Turning and walking are shared with SimPredictMove, so an online client
+   guesses its own movement exactly the way the host will do it. */
+static Vector2 PlayerSteer(Entity *p, const PlayerInput *in)
+{
+    Vector2 mv = in->move;
+    float len = Vector2Length(mv);
+    p->moving = len > 0.1f;
+    if (len > 1.0f) mv = Vector2Scale(mv, 1.0f / len);
+    if (p->moving) p->facing = Vector2Normalize(mv);
+    if (Vector2Length(in->aim) > 0.5f) p->facing = Vector2Normalize(in->aim);
+    return mv;
+}
+
+static void PlayerWalk(Entity *p, const World *w, Vector2 mv, float dt)
+{
+    float speed = p->speed * (p->slowTimer > 0 ? 0.45f : 1.0f);
+    EntityMove(p, w, Vector2Add(Vector2Scale(mv, speed * dt), Vector2Scale(p->knock, dt)));
+    EntityTick(p, dt);
+}
+
+void SimPredictMove(const World *w, Entity *p, const PlayerInput *raw, float rawDt)
+{
+    if (!p->alive) return;
+    PlayerInput in = InputUnpack(InputPack(raw));   /* rounded exactly as the host will */
+    float dt = DtUnpack(DtPack(rawDt));
+    PlayerWalk(p, w, PlayerSteer(p, &in), dt);
+}
+
+static void UpdatePlayer(Sim *s, int i, const PlayerInput *in, float dt)
+{
+    SimPlayer *sp = &s->players[i];
+    Entity *p = &sp->e;
+
+    if (!p->alive) {
+        if (in->respawn) {
+            int maxHp = p->maxHp;
+            *p = PlayerCreate(RespawnPoint(s, i), sp->character);
+            p->maxHp = p->hp = maxHp;
+            p->hurtTimer = 2.0f;   /* brief grace period */
+        }
+        return;
+    }
+
+    Vector2 mv = PlayerSteer(p, in);
+
+    if (in->shoot && p->cooldown <= 0 && p->slime <= 0) {   /* empty: time to find a slime pool */
+        p->cooldown = 0.7f;
+        Emit(s, EV_EMPTY, i, p->pos, 0, 0, 0);
+    } else if (in->shoot && p->cooldown <= 0) {
+        p->cooldown = p->attackRate;
+        for (int k = 0; k < MAX_SHOTS; k++) {
+            if (s->shots[k].alive) continue;
+            Vector2 start = Vector2Add(p->pos, Vector2Scale(p->facing, 14));
+            s->shots[k] = (Shot){ .alive = true, .pos = start, .vel = Vector2Scale(p->facing, SLIME_SPEED),
+                                  .life = p->range / SLIME_SPEED, .power = p->damage, .owner = i,
+                                  .kind = p->slimeKind, .carry = -1 };
+            p->slime--;
+            Emit(s, EV_SHOT, i, start, p->slimeKind, 0, 0);
+            break;
+        }
+    }
+
+    PlayerWalk(p, s->world, mv, dt);
+
+    /* slime pools: fill up with that colour */
+    for (int k = 0; k < s->world->poolCount; k++) {
+        const SlimePool *pool = &s->world->pools[k];
+        if (Vector2Distance(pool->pos, p->pos) > 24) continue;
+        if (p->slime == SLIME_TANK && p->slimeKind == pool->kind) continue;
+        bool changed = p->slimeKind != pool->kind;
+        int added = changed ? SLIME_TANK : SLIME_TANK - p->slime;
+        p->slimeKind = pool->kind;
+        p->slime = SLIME_TANK;
+        Emit(s, EV_REFILL, i, pool->pos, pool->kind, changed, added);
+    }
+
+    float regen = CHARACTERS[sp->character].regen;
+    if (regen > 0 && p->hp < p->maxHp) {
+        sp->regenTimer += dt;
+        if (sp->regenTimer >= regen) { sp->regenTimer = 0; p->hp++; }
+    } else {
+        sp->regenTimer = 0;
+    }
+
+    /* beacons are shared: lighting one gives everybody a heart */
+    for (int b = 0; b < s->world->shrineCount; b++) {
+        Shrine *sh = &s->world->shrines[b];
+        if (sh->found || Vector2Distance(sh->pos, p->pos) > 30) continue;
+        sh->found = true;
+        s->beaconsLit++;
+        s->spawn = sh->pos;
+        for (int k = 0; k < MAX_PLAYERS; k++) {
+            Entity *o = &s->players[k].e;
+            if (!s->players[k].active) continue;
+            o->maxHp++;
+            if (o->alive) o->hp = o->maxHp;
+        }
+        Emit(s, EV_BEACON, i, sh->pos, s->beaconsLit, s->world->shrineCount, 0);
+    }
+}
+
+/* ---------- slime and particles ---------- */
+
+/* Pull a slime tongue back to its owner. True once it got there (or must let go). */
+static bool PullBack(const Sim *s, Shot *sh, float dt)
+{
+    const SimPlayer *o = &s->players[sh->owner];
+    sh->life -= dt;
+    if (!o->active || sh->life <= 0) return true;
+    Vector2 to = Vector2Subtract(o->e.pos, sh->pos);
+    float d = Vector2Length(to);
+    float step = SLIME_PULL * dt;
+    if (d <= step + o->e.radius * 0.5f) return true;
+    sh->vel = Vector2Scale(to, SLIME_PULL / d);
+    sh->pos = Vector2Add(sh->pos, Vector2Scale(sh->vel, dt));
+    return false;
+}
+
+/* Opposites attract: a charged tongue bends toward the nearest particle with
+   the opposite charge, if one is close enough. */
+static void Attract(const Sim *s, Shot *sh, float dt)
+{
+    int want = sh->kind == SLIME_PLUS ? -1 : sh->kind == SLIME_MINUS ? 1 : 0;
+    if (!want) return;
+    const Entity *best = NULL;
+    float bestD = 120;
+    for (int k = 0; k < MAX_ENEMIES; k++) {
+        const Entity *e = &s->enemies[k];
+        if (!e->alive || e->fuzzy || ParticleCharge(e->type) != want) continue;
+        float d = Vector2Distance(e->pos, sh->pos);
+        if (d < bestD) { bestD = d; best = e; }
+    }
+    if (!best || bestD < 1) return;
+    Vector2 dir = Vector2Normalize(sh->vel);
+    Vector2 to = Vector2Scale(Vector2Subtract(best->pos, sh->pos), 1.0f / bestD);
+    if (dir.x * to.x + dir.y * to.y < 0) return;   /* only things ahead of it */
+    dir = Vector2Normalize(Vector2Add(dir, Vector2Scale(to, 9.0f * dt)));
+    sh->vel = Vector2Scale(dir, SLIME_SPEED);
+}
+
+static void UpdateShots(Sim *s, float dt)
+{
+    for (int i = 0; i < MAX_SHOTS; i++) {
+        Shot *sh = &s->shots[i];
+        if (!sh->alive) continue;
+        if (sh->back) {
+            if (!PullBack(s, sh, dt)) continue;
+            sh->alive = false;
+            if (sh->carry >= 0) {   /* fetched! it counts now */
+                const SimPlayer *o = &s->players[sh->owner];
+                Zap(s, (ParticleType)sh->carry, sh->carryPair, o->active ? o->e.pos : sh->pos, sh->owner);
+            }
+            continue;
+        }
+
+        Attract(s, sh, dt);
+        sh->pos = Vector2Add(sh->pos, Vector2Scale(sh->vel, dt));
+        sh->life -= dt;
+        bool wall = WorldSolidAt(s->world, sh->pos.x, sh->pos.y);
+        bool splat = wall;
+        float reach = SLIME_RADIUS + (sh->kind == SLIME_STICKY ? 6 : 0);   /* sticky slime grabs from further */
+        for (int k = 0; k < MAX_ENEMIES && !splat && s->building; k++) {
+            Entity *e = &s->enemies[k];
+            if (!e->alive) continue;
+            if (e->fuzzy) {
+                /* hitting any ghost measures it; the blob only lands if it picked that one */
+                int hit = -1;
+                for (int g = 0; g < GHOSTS && hit < 0; g++)
+                    if (CheckCollisionCircles(sh->pos, reach, EnemyGhostPos(e, g), e->radius + 4)) hit = g;
+                if (hit < 0) continue;
+                bool lucky = EnemySettle(e, s->world, &s->rng) == hit;
+                Emit(s, EV_SETTLE, sh->owner, e->pos, e->type, lucky, 0);
+                splat = true;
+                if (!lucky) continue;
+            } else if (!CheckCollisionCircles(sh->pos, reach, e->pos, e->radius + 2)) continue;
+            if (e->partner >= 0) Measure(s, e, sh->owner);
+            splat = true;
+            SlimeEffect fx = SlimeEffectOn((SlimeKind)sh->kind, e->type);
+            if (fx == SLIME_REPELLED) {   /* same charge: it gets pushed away, unharmed */
+                Vector2 away = Vector2Subtract(e->pos, sh->pos);
+                if (Vector2Length(away) < 0.01f) away = sh->vel;
+                e->knock = Vector2Scale(Vector2Normalize(away), 420);
+                Emit(s, EV_REPEL, sh->owner, e->pos, e->type, sh->kind, 0);
+                continue;
+            }
+            e->hurtTimer = 0;   /* every blob counts */
+            int power = sh->power * (fx == SLIME_GOOD ? SLIME_STRONG : 1);
+            EntityHurt(e, power, Vector2Subtract(sh->pos, sh->vel), 260, 0.15f);
+            if (!e->alive) {   /* caught: it rides the tongue home */
+                sh->carry = e->type;
+                sh->carryPair = e->pairBonus;
+                sh->pos = e->pos;
+                Emit(s, EV_GRAB, sh->owner, e->pos, e->type, fx == SLIME_GOOD, sh->kind);
+            }
+        }
+        if (splat && sh->carry < 0) Emit(s, EV_SPLAT, sh->owner, sh->pos, wall, sh->kind, 0);
+        if (splat || sh->life <= 0) {
+            sh->back = true;
+            sh->life = 3.0f;   /* never stretch forever, even if the owner runs off */
+        }
+    }
+}
+
+static void UpdateParticles(Sim *s, float dt)
+{
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        Entity *e = &s->enemies[i];
+        if (!e->alive) continue;
+        float dist;
+        const Entity *target = NearestPlayer(s, e->pos, &dist);
+        if (!target || dist > 1400) {   /* too far from everyone: gone, and any link with it */
+            Entity *o = Partner(s, e);
+            if (o) o->partner = -1;
+            e->alive = false;
+            continue;
+        }
+        EnemyUpdate(e, target, s->world, s->time, dt, &s->rng);
+
+        if (e->fuzzy) {   /* bumping into a ghost measures it too, without getting hurt */
+            for (int k = 0; k < MAX_PLAYERS && e->fuzzy; k++) {
+                Entity *p = &s->players[k].e;
+                if (!s->players[k].active || !p->alive) continue;
+                for (int g = 0; g < GHOSTS && e->fuzzy; g++) {
+                    if (!CheckCollisionCircles(EnemyGhostPos(e, g), e->radius, p->pos, p->radius)) continue;
+                    EnemySettle(e, s->world, &s->rng);
+                    e->hurtTimer = 0.6f;   /* dazed for a moment, so it can't bump you straight away */
+                    Emit(s, EV_SETTLE, k, e->pos, e->type, 0, 0);
+                }
+            }
+            continue;
+        }
+
+        for (int k = 0; k < MAX_PLAYERS; k++) {
+            Entity *p = &s->players[k].e;
+            if (!s->players[k].active || !p->alive) continue;
+            if (!CheckCollisionCircles(e->pos, e->radius, p->pos, p->radius)) continue;
+            if (e->hurtTimer > 0.2f) continue;   /* still dazed from settling */
+            if (e->type == P_GLUON) p->slowTimer = 1.5f;
+            EntityHurt(p, e->damage, e->pos, 380, 1.0f);
+            if (!p->alive) Emit(s, EV_BUMPED_OUT, k, p->pos, 0, 0, 0);
+        }
+    }
+}
+
+/* ---------- inputs, rounded ---------- */
+
+PackedInput InputPack(const PlayerInput *in)
+{
+    PackedInput p = { 0 };
+    Vector2 mv = in->move;
+    float len = sqrtf(mv.x * mv.x + mv.y * mv.y);
+    if (len > 1.0f) mv = (Vector2){ mv.x / len, mv.y / len };
+    p.mx = (signed char)lroundf(Clamp(mv.x, -1, 1) * 127.0f);
+    p.my = (signed char)lroundf(Clamp(mv.y, -1, 1) * 127.0f);
+    if (in->aim.x * in->aim.x + in->aim.y * in->aim.y > 0.25f) {   /* the sim's "aiming" test: length > 0.5 */
+        float turns = atan2f(in->aim.y, in->aim.x) / (2.0f * PI);
+        if (turns < 0) turns += 1.0f;
+        p.aim = (unsigned short)(lroundf(turns * 4096.0f) & 4095);
+        p.flags |= IN_AIM;
+    }
+    if (in->shoot)   p.flags |= IN_SHOOT;
+    if (in->respawn) p.flags |= IN_RESPAWN;
+    return p;
+}
+
+PlayerInput InputUnpack(PackedInput p)
+{
+    PlayerInput in = { .move = { p.mx / 127.0f, p.my / 127.0f } };
+    if (p.flags & IN_AIM) {
+        float a = (p.aim & 4095) * (2.0f * PI / 4096.0f);
+        in.aim = (Vector2){ DCos(a), DSin(a) };
+    }
+    in.shoot = p.flags & IN_SHOOT;
+    in.respawn = p.flags & IN_RESPAWN;
+    return in;
+}
+
+unsigned short DtPack(float dt)
+{
+    long q = lroundf(dt * 10000.0f);
+    return (unsigned short)(q < 1 ? 1 : q > 500 ? 500 : q);
+}
+
+float DtUnpack(unsigned short q) { return q * 0.0001f; }
+
+void SimStep(Sim *s, const PlayerInput inputs[MAX_PLAYERS], float dt)
+{
+    PackedInput p[MAX_PLAYERS];
+    for (int i = 0; i < MAX_PLAYERS; i++) p[i] = InputPack(&inputs[i]);
+    SimStepPacked(s, p, DtPack(dt));
+}
+
+void SimStepPacked(Sim *s, const PackedInput packed[MAX_PLAYERS], unsigned short dtq)
+{
+    s->eventCount = 0;
+    if (!s->building) return;   /* paused while choosing or celebrating */
+    if (s->rec) ReplayRecStep(s->rec, s, packed, dtq);
+    float dt = DtUnpack(dtq);
+    s->time += dt;
+
+    PlayerInput inputs[MAX_PLAYERS];
+    for (int i = 0; i < MAX_PLAYERS; i++) inputs[i] = InputUnpack(packed[i]);
+    for (int i = 0; i < MAX_PLAYERS; i++)
+        if (s->players[i].active) UpdatePlayer(s, i, &inputs[i], dt);
+    SpawnParticles(s, dt);
+    UpdateShots(s, dt);
+    if (s->building) UpdateParticles(s, dt);
+}

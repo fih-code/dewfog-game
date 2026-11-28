@@ -1,0 +1,1654 @@
+#include "raylib.h"
+#include "raymath.h"
+#include "world.h"
+#include "entity.h"
+#include "characters.h"
+#include "chemistry.h"
+#include "sim.h"
+#include "fx.h"
+#include "sfx.h"
+#include "net.h"
+#include "replay.h"
+#include <stdio.h>
+#include <sys/stat.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* This file is the client: it reads input, steps the simulation (sim.c),
+   turns sim events into sparkles, sounds and messages, and draws everything.
+   One or two players share this computer's keyboard and screen. */
+
+static const Color SLIME = { 150, 240, 110, 255 };
+static const Color MINT  = { 159, 232, 219, 255 };
+static const Color MIST  = { 223, 240, 236, 255 };
+
+#define LOCAL_MAX 2   /* players on one keyboard */
+/* per player: pink, yellow, then (online) blue and orange */
+static const Color PLAYER_COLOR[MAX_PLAYERS] = { { 214, 120, 196, 255 }, { 250, 214, 60, 255 },
+                                                 { 110, 160, 255, 255 }, { 255, 150, 80, 255 } };
+
+/* How far apart two players may walk: they always fit on screen at MIN_ZOOM. */
+#define MIN_ZOOM  0.8f
+#define MAX_ZOOM  1.5f
+#define FRAME_X   120.0f   /* room around the players inside the play area, in world pixels */
+#define FRAME_Y   140.0f
+
+/* The part of the screen not covered by the HUD (hearts on top, map and lab panel
+   on the right). With two players the camera keeps both inside it. */
+static Rectangle PlayArea(int sw, int sh)
+{
+    return (Rectangle){ 16, 100, sw - 16 - 232.0f, sh - 100 - 40.0f };
+}
+
+static World world;   /* large; keep off the stack */
+static Sim sim;
+static unsigned worldSeed;
+
+/* Every game played on this computer (offline or hosting) is recorded, and saved to
+   the exports folder whenever an atom or molecule is made, ready for dewfog.com. */
+static Replay rec;
+static char exportPath[512];   /* this game's export file, once it has one */
+static struct { int molecules, atoms, games; } saved;   /* everything in the exports folder */
+static char notice[200];       /* import result, shown on the start screen */
+static float noticeTimer;
+
+enum { NET_OFF, NET_HOST, NET_CLIENT };
+
+typedef enum { SCREEN_MODE, SCREEN_ONLINE, SCREEN_SELECT, SCREEN_CONNECTING, SCREEN_MOLECULE, SCREEN_PLAY, SCREEN_LOST } Screen;
+
+/* Keys for one player while playing. */
+typedef struct {
+    int up[2], down[2], left[2], right[2];
+    int shoot[4];
+    int back[2];          /* come back after being bumped out (pressed) */
+    bool mouse;           /* hold the left mouse button to aim */
+    const char *backName; /* shown in the "come back" message */
+} Keys;
+
+/* Solo: both key sets work for the one player. */
+static const Keys KEYS_SOLO = {
+    { KEY_W, KEY_UP }, { KEY_S, KEY_DOWN }, { KEY_A, KEY_LEFT }, { KEY_D, KEY_RIGHT },
+    { KEY_SPACE, KEY_J, -1, -1 }, { KEY_R, -1 }, true, "R",
+};
+static const Keys KEYS_DUO[LOCAL_MAX] = {
+    { { KEY_W, -1 }, { KEY_S, -1 }, { KEY_A, -1 }, { KEY_D, -1 },
+      { KEY_SPACE, -1, -1, -1 }, { KEY_SPACE, KEY_R }, true, "Space" },
+    { { KEY_UP, -1 }, { KEY_DOWN, -1 }, { KEY_LEFT, -1 }, { KEY_RIGHT, -1 },
+      { KEY_ENTER, KEY_RIGHT_CONTROL, KEY_KP_0, KEY_KP_ENTER }, { KEY_ENTER, KEY_KP_ENTER }, false, "Enter" },
+};
+
+/* Everything that is only about this computer's screen, not the shared game. */
+typedef struct {
+    Screen screen;
+    int players;              /* 1 or 2 on this computer */
+    int modeChoice;           /* highlighted card on the "how many players" screen (0..2) */
+    int net;                  /* NET_OFF, NET_HOST or NET_CLIENT */
+    int onlineChoice;         /* 0 host, 1 join */
+    char address[64];         /* the host's address, typed when joining */
+    char netError[160];       /* why going online didn't work */
+    bool knownActive[MAX_PLAYERS];   /* online: who we've already said hello to */
+    bool synced;              /* client: had the first snapshot */
+    int character[LOCAL_MAX]; /* chosen / highlighted index into CHARACTERS */
+    bool picked[LOCAL_MAX];   /* locked in on the character screen */
+    int pid[LOCAL_MAX];       /* index in sim.players, -1 before joining */
+    int moleculeChoice;       /* highlighted card on the molecule screen */
+    Camera2D cam;
+    bool discovered[PARTICLE_COUNT];
+    int discoveredCount;
+    bool seenFuzzy;     /* explained superposition yet */
+    bool seenPair, seenMeasure;   /* explained entanglement yet */
+    bool seenSlime[SLIME_COUNT];  /* explained each slime colour yet */
+    bool seenStrong[SLIME_COUNT]; /* ...and what it is extra good at */
+    bool seenRepel;               /* explained same charges pushing apart */
+    bool finale;        /* showing the all-five celebration */
+    bool finaleShown;   /* only celebrate once */
+    float fireworkTimer;
+    float wonTimer;     /* how long the "you made it" box has been up */
+    bool bigMap;
+    char message[200];
+    float messageTimer;
+} Game;
+
+static void ShowMessage(Game *g, const char *text)
+{
+    snprintf(g->message, sizeof g->message, "%s", text);
+    g->messageTimer = 3.5f;
+}
+
+static const Entity *Pl(const Game *g, int k) { return &sim.players[g->pid[k]].e; }
+
+/* Is sim player `id` someone playing on this computer? */
+static bool IsLocal(const Game *g, int id)
+{
+    int count = g->net ? 1 : g->players;
+    for (int k = 0; k < count; k++) if (g->pid[k] == id) return true;
+    return false;
+}
+
+static const Keys *KeysFor(const Game *g, int k) { return g->players == 1 ? &KEYS_SOLO : &KEYS_DUO[k]; }
+
+/* Which local player (0/1) owns sim player `id`, or -1. */
+static int LocalOf(const Game *g, int id)
+{
+    for (int k = 0; k < g->players; k++) if (g->pid[k] == id) return k;
+    return -1;
+}
+
+/* "Kael" when playing alone, "Player 2 (Kael)" with two. */
+static const char *Who(const Game *g, int k)
+{
+    const char *name = CHARACTERS[g->character[k]].name;
+    return g->players == 1 ? name : TextFormat("Player %d (%s)", k + 1, name);
+}
+
+static bool Won(void) { return sim.lab.done; }
+
+static bool AnyDown(const int *keys, int n)
+{
+    for (int i = 0; i < n; i++) if (keys[i] >= 0 && IsKeyDown(keys[i])) return true;
+    return false;
+}
+
+static bool AnyPressed(const int *keys, int n)
+{
+    for (int i = 0; i < n; i++) if (keys[i] >= 0 && IsKeyPressed(keys[i])) return true;
+    return false;
+}
+
+/* ---------- gamepads ----------
+   Playing alone, any gamepad controls you. With two players, gamepad 1 is
+   Player 1 and gamepad 2 is Player 2. The keyboard always keeps working too. */
+
+#define MAX_PADS  4
+#define DEADZONE  0.25f
+
+typedef struct {
+    bool on;      /* plugged in */
+    int navX;     /* -1 / +1 on the frame the stick or d-pad is pushed left / right */
+    bool a, b, start;
+} PadState;
+
+static PadState pads[MAX_PADS];
+
+/* Call once per frame, before any screen reads `pads`. */
+static void PadsUpdate(void)
+{
+    static int prevDir[MAX_PADS];
+    for (int i = 0; i < MAX_PADS; i++) {
+        PadState *p = &pads[i];
+        *p = (PadState){ 0 };
+        if (!IsGamepadAvailable(i)) { prevDir[i] = 0; continue; }
+        p->on = true;
+        float x = GetGamepadAxisMovement(i, GAMEPAD_AXIS_LEFT_X);
+        int dir = x > 0.5f ? 1 : x < -0.5f ? -1 : 0;
+        if (dir != 0 && dir != prevDir[i]) p->navX = dir;   /* one step per push */
+        prevDir[i] = dir;
+        if (IsGamepadButtonPressed(i, GAMEPAD_BUTTON_LEFT_FACE_RIGHT)) p->navX = 1;
+        if (IsGamepadButtonPressed(i, GAMEPAD_BUTTON_LEFT_FACE_LEFT))  p->navX = -1;
+        p->a     = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
+        p->b     = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT);
+        p->start = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_MIDDLE_RIGHT);
+    }
+}
+
+/* Does gamepad `pad` belong to local player k? (k = -1: anybody's pad counts) */
+static bool PadOwned(const Game *g, int k, int pad)
+{
+    return pads[pad].on && (k < 0 || g->players == 1 || pad == k);
+}
+
+static int PadNav(const Game *g, int k)
+{
+    for (int i = 0; i < MAX_PADS; i++) if (PadOwned(g, k, i) && pads[i].navX) return pads[i].navX;
+    return 0;
+}
+
+static bool PadA(const Game *g, int k)     { for (int i = 0; i < MAX_PADS; i++) if (PadOwned(g, k, i) && pads[i].a) return true; return false; }
+static bool PadB(const Game *g, int k)     { for (int i = 0; i < MAX_PADS; i++) if (PadOwned(g, k, i) && pads[i].b) return true; return false; }
+static bool PadStart(const Game *g, int k) { for (int i = 0; i < MAX_PADS; i++) if (PadOwned(g, k, i) && pads[i].start) return true; return false; }
+
+static bool HasPad(const Game *g, int k)
+{
+    for (int i = 0; i < MAX_PADS; i++) if (PadOwned(g, k, i)) return true;
+    return false;
+}
+
+/* Gamepad part of a player's input. */
+static void PadInput(const Game *g, int k, PlayerInput *in)
+{
+    for (int i = 0; i < MAX_PADS; i++) {
+        if (!PadOwned(g, k, i)) continue;
+        Vector2 mv = { GetGamepadAxisMovement(i, GAMEPAD_AXIS_LEFT_X), GetGamepadAxisMovement(i, GAMEPAD_AXIS_LEFT_Y) };
+        if (Vector2Length(mv) < DEADZONE) mv = (Vector2){ 0 };
+        if (IsGamepadButtonDown(i, GAMEPAD_BUTTON_LEFT_FACE_UP))    mv.y -= 1;
+        if (IsGamepadButtonDown(i, GAMEPAD_BUTTON_LEFT_FACE_DOWN))  mv.y += 1;
+        if (IsGamepadButtonDown(i, GAMEPAD_BUTTON_LEFT_FACE_LEFT))  mv.x -= 1;
+        if (IsGamepadButtonDown(i, GAMEPAD_BUTTON_LEFT_FACE_RIGHT)) mv.x += 1;
+        if (Vector2Length(mv) > 1) mv = Vector2Normalize(mv);
+        if (Vector2Length(in->move) < 0.1f) in->move = mv;   /* keyboard wins if both are used */
+
+        /* A / right bumper / right trigger: slime where you face. Right stick: aim and slime. */
+        if (IsGamepadButtonDown(i, GAMEPAD_BUTTON_RIGHT_FACE_DOWN) ||
+            IsGamepadButtonDown(i, GAMEPAD_BUTTON_RIGHT_TRIGGER_1) ||
+            IsGamepadButtonDown(i, GAMEPAD_BUTTON_RIGHT_TRIGGER_2)) in->shoot = true;
+        Vector2 aim = { GetGamepadAxisMovement(i, GAMEPAD_AXIS_RIGHT_X), GetGamepadAxisMovement(i, GAMEPAD_AXIS_RIGHT_Y) };
+        if (Vector2Length(aim) > 0.4f) { in->aim = Vector2Normalize(aim); in->shoot = true; }
+
+        if (pads[i].a || pads[i].start) in->respawn = true;
+    }
+}
+
+/* Midpoint of the players still standing (all of them if nobody is). */
+static Vector2 Middle(const Game *g, float *spanX, float *spanY)
+{
+    Vector2 lo = { 1e30f, 1e30f }, hi = { -1e30f, -1e30f };
+    bool anyAlive = false;
+    for (int k = 0; k < g->players; k++) anyAlive |= Pl(g, k)->alive;
+    for (int k = 0; k < g->players; k++) {
+        const Entity *p = Pl(g, k);
+        if (anyAlive && !p->alive) continue;
+        lo = Vector2Min(lo, p->pos);
+        hi = Vector2Max(hi, p->pos);
+    }
+    if (spanX) *spanX = hi.x - lo.x;
+    if (spanY) *spanY = hi.y - lo.y;
+    return Vector2Scale(Vector2Add(lo, hi), 0.5f);
+}
+
+static PlayerInput ReadInput(const Game *g, int k, int sw, int sh)
+{
+    const Keys *ks = KeysFor(g, k);
+    const Entity *me = Pl(g, k);
+    PlayerInput in = { 0 };
+    if (AnyDown(ks->up, 2))    in.move.y -= 1;
+    if (AnyDown(ks->down, 2))  in.move.y += 1;
+    if (AnyDown(ks->left, 2))  in.move.x -= 1;
+    if (AnyDown(ks->right, 2)) in.move.x += 1;
+    if (Vector2Length(in.move) > 0) in.move = Vector2Normalize(in.move);
+
+    /* hold the shoot key to slime where you face, or hold the mouse button to aim */
+    in.shoot = AnyDown(ks->shoot, 4);
+    if (ks->mouse && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+        Vector2 m = GetScreenToWorld2D(GetMousePosition(), g->cam);
+        Vector2 d = Vector2Subtract(m, me->pos);
+        if (Vector2Length(d) > 1) in.aim = Vector2Normalize(d);
+        in.shoot = true;
+    }
+    in.respawn = AnyPressed(ks->back, 2);
+    PadInput(g, k, &in);
+
+    /* Two players share one screen: don't let them walk further apart than fits. */
+    if (g->players == 2) {
+        const Entity *o = Pl(g, 1 - k);
+        if (me->alive && o->alive) {
+            Rectangle view = PlayArea(sw, sh);
+            float maxX = view.width / MIN_ZOOM - FRAME_X, maxY = view.height / MIN_ZOOM - FRAME_Y;
+            float dx = me->pos.x - o->pos.x, dy = me->pos.y - o->pos.y;
+            if (fabsf(dx) >= maxX && in.move.x * dx > 0) in.move.x = 0;
+            if (fabsf(dy) >= maxY && in.move.y * dy > 0) in.move.y = 0;
+        }
+    }
+    return in;
+}
+
+static const char *PartName(int t)
+{
+    return t == P_PHOTON ? "light" : PARTICLES[t].name;
+}
+
+/* ---------- export and import (.dewfog files for dewfog.com) ---------- */
+
+static const char *ExportDir(void)
+{
+    static char dir[400];   /* leaves room for a file name in 512-byte paths */
+    snprintf(dir, sizeof dir, "%sexports", GetApplicationDirectory());
+    return dir;
+}
+
+/* Start recording a fresh game (call right after SimInit). */
+static void StartRecording(unsigned seed)
+{
+    ReplayBegin(&rec, seed);
+    sim.rec = &rec;
+    exportPath[0] = 0;
+}
+
+/* Add up what's in the exports folder (from the files' own lists; each was checked
+   when it was imported or made here). */
+static void RefreshSaved(void)
+{
+    memset(&saved, 0, sizeof saved);
+    if (!DirectoryExists(ExportDir())) return;
+    FilePathList files = LoadDirectoryFilesEx(ExportDir(), ".dewfog", false);
+    for (unsigned i = 0; i < files.count; i++) {
+        ReplayInfo info;
+        if (!ReplayReadInfo(files.paths[i], &info)) continue;
+        saved.games++;
+        for (int m = 0; m < MOLECULE_COUNT; m++) saved.molecules += info.molecules[m];
+        for (int e = 0; e < ELEMENT_COUNT; e++) saved.atoms += info.atoms[e];
+    }
+    UnloadDirectoryFiles(files);
+}
+
+/* Save this game so far. Done after every atom and molecule, so nothing is lost. */
+static void SaveExport(const Game *g)
+{
+    if (g->net == NET_CLIENT || sim.rec != &rec) return;   /* the host saves online games */
+    mkdir(ExportDir(), 0755);
+    if (!exportPath[0]) {
+        char when[32];
+        time_t t = (time_t)rec.created;
+        strftime(when, sizeof when, "%Y%m%d-%H%M%S", localtime(&t));
+        snprintf(exportPath, sizeof exportPath, "%s/dewfog-%s.dewfog", ExportDir(), when);
+    }
+    if (!ReplaySave(&rec, &sim, exportPath)) TraceLog(LOG_WARNING, "Could not save %s", exportPath);
+    RefreshSaved();
+}
+
+/* "2 Water, 1 Oxygen" (or how many atoms, if no molecule was finished). */
+static const char *MadeText(const ReplayInfo *info)
+{
+    static char text[160];
+    text[0] = 0;
+    for (int m = 0; m < MOLECULE_COUNT; m++) {
+        if (!info->molecules[m]) continue;
+        size_t n = strlen(text);
+        snprintf(text + n, sizeof text - n, "%s%d %s", n ? ", " : "", info->molecules[m], MOLECULES[m].name);
+    }
+    if (!text[0]) {
+        int atoms = 0;
+        for (int e = 0; e < ELEMENT_COUNT; e++) atoms += info->atoms[e];
+        snprintf(text, sizeof text, "%d atom%s", atoms, atoms == 1 ? "" : "s");
+    }
+    return text;
+}
+
+static void Notice(const char *text)
+{
+    snprintf(notice, sizeof notice, "%s", text);
+    noticeTimer = 7.0f;
+}
+
+/* A .dewfog file dropped on the window: check it by playing it again, then keep it. */
+static void ImportFile(const char *path)
+{
+    if (!IsFileExtension(path, ".dewfog")) { Notice("Only .dewfog files can be imported."); return; }
+    ReplayInfo info;
+    if (!ReplayVerifyFile(path, &info)) { Notice(TextFormat("That file didn't check out: %s", info.reason)); return; }
+
+    /* the same game already here? keep whichever got further */
+    char target[512];
+    snprintf(target, sizeof target, "%s/dewfog-import-%016llx.dewfog", ExportDir(), info.gameId);
+    if (DirectoryExists(ExportDir())) {
+        FilePathList files = LoadDirectoryFilesEx(ExportDir(), ".dewfog", false);
+        bool newer = true;
+        for (unsigned i = 0; i < files.count; i++) {
+            ReplayInfo have;
+            if (!ReplayReadInfo(files.paths[i], &have) || have.gameId != info.gameId) continue;
+            if (have.streamLen >= info.streamLen) newer = false;
+            else snprintf(target, sizeof target, "%s", files.paths[i]);   /* replace the shorter save */
+        }
+        UnloadDirectoryFiles(files);
+        if (!newer) { Notice("You already have that game."); return; }
+    }
+
+    int len = 0;
+    unsigned char *data = LoadFileData(path, &len);
+    mkdir(ExportDir(), 0755);
+    bool ok = data && SaveFileData(target, data, len);
+    UnloadFileData(data);
+    Notice(ok ? TextFormat("Imported and checked: %s", MadeText(&info)) : "Couldn't save the imported file.");
+    RefreshSaved();
+}
+
+static void HandleDrops(Game *g)
+{
+    if (!IsFileDropped()) return;
+    FilePathList files = LoadDroppedFiles();
+    for (unsigned i = 0; i < files.count; i++) ImportFile(files.paths[i]);
+    UnloadDroppedFiles(files);
+    if (g->screen == SCREEN_PLAY) ShowMessage(g, notice);   /* the start screen shows it by itself */
+}
+
+/* Turn what happened in the sim into effects, sounds and messages. */
+static void HandleEvents(Game *g)
+{
+    for (int i = 0; i < sim.eventCount; i++) {
+        const SimEvent *ev = &sim.events[i];
+        switch (ev->type) {
+        case EV_SHOT:
+            SfxSlimeShot(ev->a);
+            break;
+        case EV_SPLAT:   /* the tongue stuck to something and pulls back */
+            FxBurst(ev->pos, SLIMES[ev->b].color, ev->a ? 5 : 7, 80);
+            break;
+        case EV_GRAB:    /* zapped and caught: it rides the tongue home */
+            FxBurst(ev->pos, PARTICLES[ev->a].color, ev->b ? 30 : 18, ev->b ? 240 : 180);
+            FxBurst(ev->pos, SLIMES[ev->c].color, 10, 120);
+            if (ev->b && IsLocal(g, ev->player) && !g->seenStrong[ev->c]) {
+                g->seenStrong[ev->c] = true;
+                ShowMessage(g, ev->c == SLIME_STICKY
+                    ? TextFormat("So sticky! Yellow slime grabs a %s with no charge easily.", PARTICLES[ev->a].name)
+                    : TextFormat("Opposites attract! %s grabs the %s easily.", SLIMES[ev->c].name, PARTICLES[ev->a].name));
+                g->messageTimer = 5.0f;
+            }
+            break;
+        case EV_REPEL: {   /* same charge: pushed away */
+            Color c = SLIMES[ev->b].color;
+            FxBurst(ev->pos, c, 12, 200);
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y - 18 }, c, "Pushed away!");
+            if (IsLocal(g, ev->player) && !g->seenRepel) {
+                g->seenRepel = true;
+                ShowMessage(g, TextFormat("Same charges push apart! %s won't stick to a %s.", SLIMES[ev->b].name, PARTICLES[ev->a].name));
+                g->messageTimer = 6.0f;
+            }
+        } break;
+        case EV_REFILL:
+            if (!ev->b && ev->c < 5) break;   /* just topping up while standing in the pool */
+            SfxRefill();
+            FxBurst(ev->pos, SLIMES[ev->a].color, 24, 160);
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y - 20 }, SLIMES[ev->a].color,
+                    ev->b ? TextFormat("%s!", SLIMES[ev->a].name) : "Slime full!");
+            if (IsLocal(g, ev->player) && ev->b && !g->seenSlime[ev->a]) {
+                g->seenSlime[ev->a] = true;
+                ShowMessage(g, SLIMES[ev->a].blurb);
+                g->messageTimer = 6.0f;
+            }
+            break;
+        case EV_EMPTY:
+            if (!IsLocal(g, ev->player)) break;
+            SfxEmpty();
+            FxBurst(ev->pos, (Color){ 120, 130, 120, 255 }, 5, 60);
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y - 30 }, MIST, "Out of slime!");
+            if (g->messageTimer <= 0) {
+                ShowMessage(g, "Your slime fetcher is empty! Find a slime pool to fill it up.");
+                g->messageTimer = 4.0f;
+            }
+            break;
+        case EV_MEASURE: {   /* one half measured: the other is decided too, the opposite way */
+            const char *mine = ev->a > 0 ? "Spin up!" : "Spin down!";
+            const char *theirs = ev->a > 0 ? "Spin down!" : "Spin up!";
+            Color up = { 120, 230, 255, 255 }, down = { 255, 120, 200, 255 };
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y - 18 }, ev->a > 0 ? up : down, mine);
+            if (ev->b >= 0 && ev->b < MAX_ENEMIES && sim.enemies[ev->b].alive) {
+                Vector2 other = sim.enemies[ev->b].pos;
+                FxPopup((Vector2){ other.x, other.y - 18 }, ev->a > 0 ? down : up, theirs);
+                FxBurst(other, ev->a > 0 ? down : up, 18, 150);
+                for (int k = 1; k < 8; k++) FxBurst(Vector2Lerp(ev->pos, other, k / 8.0f), (Color){ 220, 200, 255, 255 }, 3, 60);   /* the thread snaps */
+            }
+            if (!g->seenMeasure) {
+                g->seenMeasure = true;
+                ShowMessage(g, "Always opposite! Zap the other one for a bonus part.");
+                g->messageTimer = 5.0f;
+            }
+        } break;
+        case EV_PAIR:
+            FxBurst(ev->pos, (Color){ 220, 200, 255, 255 }, 40, 260);
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y + 26 }, PARTICLES[ev->a].color, TextFormat("Pair complete! +1 %s", PartName(ev->a)));
+            break;
+        case EV_SETTLE: {   /* a fuzzy particle picked one spot */
+            Color c = PARTICLES[ev->a].color;
+            FxBurst(ev->pos, c, 22, 160);
+            FxBurst(ev->pos, WHITE, 10, 220);
+            FxPopup(ev->pos, c, ev->b ? "Lucky guess!" : "It picked a spot!");
+        } break;
+        case EV_ZAP: {
+            const ParticleDef *d = &PARTICLES[ev->a];
+            FxBurst(ev->pos, d->color, 16, 150);   /* fetched home: a little gulp */
+            FxBurst(ev->pos, SLIME, 8, 100);
+            int gift = ev->b;
+            switch (ev->a) {
+            case P_QUARK:
+                if (gift >= 0) FxPopup(ev->pos, PARTICLES[gift].color, TextFormat("3 quarks = +1 %s!", PartName(gift)));
+                else           FxPopup(ev->pos, d->color, TextFormat("Quark %d/3", ev->c));
+                break;
+            case P_GLUON:
+                FxPopup(ev->pos, d->color, "+1 heart");
+                break;
+            case P_NEUTRINO:
+                FxPopup(ev->pos, PARTICLES[gift].color, TextFormat("Lucky! +1 %s", PartName(gift)));
+                break;
+            default:
+                FxPopup(ev->pos, d->color, TextFormat("+1 %s", PartName(ev->a)));
+                break;
+            }
+        } break;
+        case EV_ATOM: {
+            const ElementDef *el = &ELEMENTS[ev->a];
+            ShowMessage(g, TextFormat("%s built %s %s atom!  (%s)", g->net ? "Your team" : g->players == 1 ? "You" : "You two",
+                                      strchr("AEIOU", el->name[0]) ? "an" : "a", el->name, el->symbol));
+            FxBurst(ev->pos, el->color, 60, 320);
+            FxBurst(ev->pos, WHITE, 20, 260);
+            SaveExport(g);
+        } break;
+        case EV_MOLECULE:
+            SaveExport(g);
+            for (int k = 0; k < 5; k++) FxBurst(ev->pos, k % 2 ? SLIME : MINT, 50, 300 + k * 60);
+            if (ev->b == MOLECULE_COUNT && !g->finaleShown) {
+                g->finale = true;
+                g->messageTimer = 0;
+                SfxFanfare();
+            }
+            break;
+        case EV_BEACON:
+            if (ev->a == ev->b) ShowMessage(g, "Every beacon lit. The sector is yours.");
+            else ShowMessage(g, "Beacon lit!  Max HP +1, respawn point set.");
+            break;
+        case EV_BUMPED_OUT: {
+            int k = LocalOf(g, ev->player);
+            if (k < 0) break;
+            if (g->players == 1)
+                ShowMessage(g, HasPad(g, 0) ? "Bonk! Too many bumps.  Press R or A to try again."
+                                            : "Bonk! Too many bumps.  Press R to try again.");
+            else
+                ShowMessage(g, TextFormat("Bonk! %s needs a rest.  Press %s%s to come back.", Who(g, k),
+                                          KeysFor(g, k)->backName, HasPad(g, k) ? " or A" : ""));
+        } break;
+        }
+    }
+}
+
+/* Particles count as discovered once they come near one of us. */
+static void CheckDiscoveries(Game *g)
+{
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        const Entity *e = &sim.enemies[i];
+        if (e->alive && e->partner >= 0 && !g->seenPair && g->messageTimer <= 0) {
+            bool near = false;
+            for (int k = 0; k < g->players; k++) near |= Vector2Distance(e->pos, Pl(g, k)->pos) < 330;
+            if (near) {
+                g->seenPair = true;
+                ShowMessage(g, "Entangled! Zap one and the other's spin is decided too.");
+                g->messageTimer = 6.0f;
+                return;
+            }
+        }
+        if (e->alive && e->fuzzy && !g->seenFuzzy && g->messageTimer <= 0) {   /* wait for a quiet moment */
+            bool near = false;
+            for (int k = 0; k < g->players; k++) near |= Vector2Distance(e->pos, Pl(g, k)->pos) < 330;
+            if (near) {
+                g->seenFuzzy = true;
+                ShowMessage(g, TextFormat("Superposition! This %s is in 3 places until you slime it!",
+                                          PARTICLES[e->type].name));
+                g->messageTimer = 6.0f;   /* a big idea: give it time to be read */
+                return;
+            }
+        }
+        if (!e->alive || g->discovered[e->type]) continue;
+        bool near = false;
+        for (int k = 0; k < g->players; k++) near |= Vector2Distance(e->pos, Pl(g, k)->pos) < 330;
+        if (!near) continue;
+        g->discovered[e->type] = true;
+        g->discoveredCount++;
+        ShowMessage(g, TextFormat("New particle: %s!  %s", PARTICLES[e->type].name, PARTICLES[e->type].blurb));
+    }
+}
+
+/* A shimmering thread between the two halves of each entangled pair. */
+static void DrawLinks(void)
+{
+    float t = (float)GetTime();
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        const Entity *e = &sim.enemies[i];
+        int j = e->partner;
+        if (!e->alive || j <= i || j >= MAX_ENEMIES) continue;   /* draw each pair once */
+        const Entity *o = &sim.enemies[j];
+        if (!o->alive || o->partner != i) continue;
+        Vector2 d = Vector2Subtract(o->pos, e->pos);
+        float len = Vector2Length(d);
+        if (len < 1) continue;
+        Vector2 side = { -d.y / len, d.x / len };
+        int dots = (int)(len / 9);
+        for (int k = 1; k < dots; k++) {
+            float f = (float)k / dots;
+            float wave = sinf(f * 12.0f - t * 6.0f) * 5.0f * sinf(f * PI);
+            Vector2 at = Vector2Add(Vector2Lerp(e->pos, o->pos, f), Vector2Scale(side, wave));
+            float glow = 0.35f + 0.3f * sinf(f * 20.0f - t * 9.0f);
+            DrawCircleV(at, 2.0f, ColorAlpha((Color){ 220, 200, 255, 255 }, glow));
+        }
+    }
+}
+
+/* A little + or - for the charged slimes, so kids can see which is which. */
+static void DrawCharge(Vector2 c, int kind, float size, Color col)
+{
+    if (kind != SLIME_PLUS && kind != SLIME_MINUS) return;
+    DrawLineEx((Vector2){ c.x - size, c.y }, (Vector2){ c.x + size, c.y }, 2.0f, col);
+    if (kind == SLIME_PLUS) DrawLineEx((Vector2){ c.x, c.y - size }, (Vector2){ c.x, c.y + size }, 2.0f, col);
+}
+
+/* Slime tongues: a wobbly gooey strand from the player to a sticky blob at the tip.
+   A caught particle sits inside the blob while it is pulled home. Each colour
+   looks a bit different: red crackles with sparks, blue is bubbly, yellow is
+   thick and drippy. */
+static void DrawShots(void)
+{
+    float t = (float)GetTime();
+    for (int i = 0; i < MAX_SHOTS; i++) {
+        const Shot *s = &sim.shots[i];
+        if (!s->alive) continue;
+        const SimPlayer *o = &sim.players[s->owner];
+        const SlimeDef *sd = &SLIMES[s->kind];
+        Color fill = sd->color, dark = sd->dark;
+        bool sticky = s->kind == SLIME_STICKY;
+
+        if (o->active) {
+            Vector2 base = Vector2Add(o->e.pos, Vector2Scale(o->e.facing, 8));
+            Vector2 d = Vector2Subtract(s->pos, base);
+            float len = Vector2Length(d);
+            if (len > 4) {
+                Vector2 side = { -d.y / len, d.x / len };
+                /* wiggles more while stretching out, goes taut while pulling back */
+                float amp = (s->back ? 2.0f : sticky ? 3.0f : 5.0f) * fminf(1.0f, len / 80.0f);
+                float thick = sticky ? 1.3f : 0.0f;
+                int dots = (int)(len / 5) + 2;
+                #define STRAND_AT(f, extra) Vector2Add(Vector2Lerp(base, s->pos, (f)), \
+                    Vector2Scale(side, sinf((f) * PI) * amp * sinf((f) * 9.0f - t * 16.0f + i) + (extra)))
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int k = 0; k <= dots; k++) {
+                        float f = (float)k / dots;
+                        float r = 2.2f + 1.6f * f + thick;
+                        DrawCircleV(STRAND_AT(f, 0), pass ? r : r + 1.3f, pass ? fill : dark);
+                    }
+                }
+                for (int k = 1; k < dots; k += 3)   /* wet shine along the strand */
+                    DrawCircleV(STRAND_AT((float)k / dots, -1.0f), 0.9f, ColorAlpha(WHITE, 0.55f));
+
+                if (s->kind == SLIME_PLUS) {          /* electric crackles */
+                    for (int k = 0; k < 3; k++) {
+                        float f = fmodf(t * 3.7f + k * 0.37f + i * 0.13f, 1.0f);
+                        Vector2 at = STRAND_AT(f, 0);
+                        float j = 4.0f * sinf(t * 70.0f + k * 5);
+                        DrawLineEx(at, Vector2Add(at, (Vector2){ j, -5 }), 1.5f, ColorAlpha((Color){ 255, 240, 170, 255 }, 0.9f));
+                    }
+                } else if (s->kind == SLIME_MINUS) {  /* bubbles travelling down the strand */
+                    for (int k = 0; k < 4; k++) {
+                        float f = fmodf(k * 0.25f - t * 1.6f + i * 0.1f + 4.0f, 1.0f);
+                        Vector2 at = STRAND_AT(f, 0);
+                        DrawCircleV(at, 3.6f, dark);
+                        DrawCircleV(at, 2.8f, ColorAlpha((Color){ 190, 225, 255, 255 }, 0.9f));
+                        DrawCircleV((Vector2){ at.x - 1, at.y - 1 }, 0.8f, WHITE);
+                    }
+                } else if (sticky) {                  /* drips hanging off the strand */
+                    for (int k = 1; k < 4; k++) {
+                        float f = k / 4.0f;
+                        Vector2 at = STRAND_AT(f, 0);
+                        float drop = 3.0f + 5.0f * (0.5f + 0.5f * sinf(t * 3.0f + k * 2.0f + i));
+                        DrawLineEx(at, (Vector2){ at.x, at.y + drop }, 2.0f, fill);
+                        DrawCircleV((Vector2){ at.x, at.y + drop }, 2.2f, fill);
+                    }
+                }
+                #undef STRAND_AT
+            }
+        }
+
+        float wob = 1.0f + 0.15f * sinf(t * 30.0f + i);
+        if (s->carry >= 0) {   /* a particle stuck in a big blob of goo */
+            const ParticleDef *pd = &PARTICLES[s->carry];
+            Texture2D tex = ParticleTexture((ParticleType)s->carry);
+            float r = (pd->radius + 7.0f + (sticky ? 2.0f : 0.0f)) * wob;
+            DrawCircleV(s->pos, r + 1.5f, dark);
+            DrawCircleV(s->pos, r, fill);
+            /* placed like EntityDraw does: 2x, hitbox centre on the blob */
+            DrawTexturePro(tex, (Rectangle){ 0, 0, (float)tex.width, (float)tex.height },
+                           (Rectangle){ roundf(s->pos.x - pd->anchorX * 2), roundf(s->pos.y + pd->radius - tex.height * 2),
+                                        tex.width * 2.0f, tex.height * 2.0f },
+                           (Vector2){ 0 }, 0, WHITE);
+            DrawCircleV(s->pos, r, ColorAlpha(fill, 0.35f));   /* goo over the top */
+            DrawCircleV((Vector2){ s->pos.x - r * 0.45f, s->pos.y - r * 0.45f }, 2.5f, ColorAlpha(WHITE, 0.85f));
+        } else {
+            float r = (SLIME_RADIUS + (sticky ? 2.0f : 0.0f)) * wob;
+            DrawCircleV(s->pos, r + 1.5f, dark);
+            DrawCircleV(s->pos, r, fill);
+            DrawCircleV((Vector2){ s->pos.x - 2, s->pos.y - 2 }, 1.8f, ColorAlpha(WHITE, 0.85f));
+            DrawCharge(s->pos, s->kind, 3.0f, WHITE);
+        }
+    }
+}
+
+/* Slime pools: bubbling puddles. Walk in to fill your slime fetcher. */
+static void DrawPools(Camera2D cam, int sw, int sh)
+{
+    float t = (float)GetTime();
+    Vector2 tl = GetScreenToWorld2D((Vector2){ 0, 0 }, cam), br = GetScreenToWorld2D((Vector2){ (float)sw, (float)sh }, cam);
+    for (int i = 0; i < world.poolCount; i++) {
+        const SlimePool *p = &world.pools[i];
+        if (p->pos.x < tl.x - 40 || p->pos.x > br.x + 40 || p->pos.y < tl.y - 40 || p->pos.y > br.y + 40) continue;
+        const SlimeDef *sd = &SLIMES[p->kind];
+        float breathe = 1.0f + 0.04f * sinf(t * 2.0f + i);
+        float rx = 22 * breathe, ry = 12 * breathe;
+        DrawEllipse((int)p->pos.x, (int)p->pos.y + 2, rx + 3, ry + 3, (Color){ 0, 0, 0, 70 });
+        DrawEllipse((int)p->pos.x, (int)p->pos.y, rx + 2, ry + 2, sd->dark);
+        DrawEllipse((int)p->pos.x, (int)p->pos.y, rx, ry, sd->color);
+        DrawEllipse((int)p->pos.x - 4, (int)p->pos.y - 3, rx * 0.55f, ry * 0.4f, ColorAlpha(WHITE, 0.25f));
+        for (int k = 0; k < 3; k++) {   /* bubbles grow and pop */
+            float life = fmodf(t * 0.8f + k * 0.33f + i * 0.17f, 1.0f);
+            float bx = p->pos.x + sinf(i * 3.1f + k * 2.3f) * rx * 0.55f;
+            float by = p->pos.y + cosf(i * 1.7f + k * 1.9f) * ry * 0.4f;
+            if (life < 0.85f) {
+                DrawCircleLines((int)bx, (int)by, 1.0f + life * 3.5f, ColorAlpha(WHITE, 0.7f));
+            } else {
+                DrawCircleV((Vector2){ bx, by - 3 }, 1.0f, ColorAlpha(WHITE, 0.8f));   /* pop! */
+            }
+        }
+        DrawCharge(p->pos, p->kind, 4.0f, ColorAlpha(WHITE, 0.9f));
+    }
+}
+
+/* With two players, a coloured ring and number so each kid can find themselves. */
+static void DrawPlayerTags(const Game *g)
+{
+    if (g->players < 2 && !g->net) return;
+    int count = g->net ? MAX_PLAYERS : g->players;
+    for (int k = 0; k < count; k++) {
+        int id = g->net ? k : g->pid[k];
+        if (!sim.players[id].active) continue;
+        const Entity *p = &sim.players[id].e;
+        if (!p->alive) continue;
+        Color c = PLAYER_COLOR[g->net ? id : k];
+        DrawEllipseLines((int)p->pos.x, (int)(p->pos.y + p->radius * 0.8f), p->radius + 3, (p->radius + 3) * 0.4f, c);
+        const char *n = !g->net ? TextFormat("%d", k + 1) : id == g->pid[0] ? "You" : CHARACTERS[sim.players[id].character].name;
+        int y = (int)(p->pos.y - p->radius - 34);
+        DrawTriangle((Vector2){ p->pos.x - 5, y + 14.0f }, (Vector2){ p->pos.x, y + 20.0f }, (Vector2){ p->pos.x + 5, y + 14.0f }, c);
+        /* names of players standing close together go on separate rows */
+        int w = MeasureText(n, 14), row = 0;
+        for (int j = 0; j < k; j++) {
+            int other = g->net ? j : g->pid[j];
+            const Entity *o = &sim.players[other].e;
+            if (sim.players[other].active && o->alive && fabsf(o->pos.x - p->pos.x) < w + 10 && fabsf(o->pos.y - p->pos.y) < 30) row++;
+        }
+        if (row > 0) DrawLine((int)p->pos.x, y + 14, (int)p->pos.x, y + 14 - row * 16, ColorAlpha(c, 0.6f));
+        DrawText(n, (int)p->pos.x - w / 2, y - row * 16, 14, c);
+    }
+}
+
+static void DrawHearts(const Game *g, int k, int y)
+{
+    const Entity *p = Pl(g, k);
+    int x = 16;
+    if (g->players > 1) {
+        DrawText(TextFormat("P%d", k + 1), x, y, 18, PLAYER_COLOR[k]);
+        x += 34;
+    }
+    if (g->net) {   /* online: a dot in my colour, matching my ring and map dot */
+        DrawCircle(x + 6, y + 9, 6, PLAYER_COLOR[g->pid[0]]);
+        x += 22;
+    }
+    for (int i = 0; i < p->maxHp; i++) {
+        Color c = i < p->hp ? (Color){ 220, 50, 60, 255 } : (Color){ 60, 30, 35, 255 };
+        DrawRectangle(x + i * 22, y, 18, 18, c);
+        DrawRectangleLines(x + i * 22, y, 18, 18, (Color){ 20, 10, 10, 255 });
+    }
+
+    /* the slime fetcher: a tank that empties as you sling, in the slime's colour */
+    const SlimeDef *sd = &SLIMES[p->slimeKind];
+    int tx = x + p->maxHp * 22 + 16, tw = 110;
+    float fill = (float)p->slime / SLIME_TANK;
+    bool low = p->slime <= SLIME_TANK / 5;
+    Rectangle tank = { (float)tx, (float)y + 1, (float)tw, 16 };
+    DrawRectangleRounded(tank, 0.5f, 6, (Color){ 7, 13, 16, 220 });
+    if (p->slime > 0)
+        DrawRectangleRounded((Rectangle){ tank.x + 2, tank.y + 2, (tw - 4) * fill, 12 }, 0.5f, 6, sd->color);
+    float blink = low && fmodf((float)GetTime(), 0.6f) < 0.3f ? 1.0f : 0.6f;
+    DrawRectangleRoundedLinesEx(tank, 0.5f, 6, 1.5f, ColorAlpha(low ? (Color){ 255, 120, 120, 255 } : sd->color, blink));
+    DrawCharge((Vector2){ tank.x + tw / 2.0f, tank.y + 8 }, p->slimeKind, 4.0f, WHITE);
+    const char *label = p->slime > 0 ? sd->name : "Empty! Find a pool";
+    DrawText(label, tx + tw + 8, y + 1, 16, ColorAlpha(p->slime > 0 ? sd->color : (Color){ 255, 120, 120, 255 }, 0.9f));
+}
+
+static void DrawHud(Game *g, int sw, int sh)
+{
+    for (int k = 0; k < g->players; k++) DrawHearts(g, k, 16 + k * 26);
+    DrawText(TextFormat("Zapped %d    Beacons %d/%d    Particles %d/%d    Explored %.1f%%",
+                        sim.zapped, sim.beaconsLit, world.shrineCount,
+                        g->discoveredCount, PARTICLE_COUNT, WorldExploredPercent(&world)),
+             16, 18 + g->players * 26, 20, ColorAlpha(MIST, 0.9f));
+
+    Vector2 dots[MAX_PLAYERS];
+    Color cols[MAX_PLAYERS];
+    int nd = 0;
+    if (g->net) {
+        for (int i = 0; i < MAX_PLAYERS; i++) {
+            if (!sim.players[i].active || i == g->pid[0]) continue;
+            dots[nd] = sim.players[i].e.pos;
+            cols[nd++] = PLAYER_COLOR[i];
+        }
+        dots[nd] = Pl(g, 0)->pos;   /* mine last, so it's on top */
+        cols[nd++] = PLAYER_COLOR[g->pid[0]];
+    } else {
+        for (int k = 0; k < g->players; k++, nd++) {
+            dots[nd] = Pl(g, k)->pos;
+            cols[nd] = g->players == 1 ? PLAYER_COLOR[0] : PLAYER_COLOR[k];
+        }
+    }
+    if (g->net) {
+        int online = 0;
+        for (int i = 0; i < MAX_PLAYERS; i++) online += sim.players[i].active;
+        const char *who = TextFormat("%s:  %d player%s", g->net == NET_HOST ? "Hosting" : "Online", online, online == 1 ? "" : "s");
+        DrawText(who, 16, 44 + g->players * 26, 18, ColorAlpha(MINT, 0.75f));
+    }
+    if (g->bigMap) {
+        float size = (float)(sh < sw ? sh : sw) - 80;
+        WorldDrawMap(&world, dots, cols, nd, (Rectangle){ (sw - size) / 2, (sh - size) / 2, size, size });
+    } else {
+        WorldDrawMap(&world, dots, cols, nd, (Rectangle){ (float)sw - 176, 16, 160, 160 });
+        DrawLabPanel(&sim.lab, sim.quarks, (Rectangle){ (float)sw - 216, 190, 200, 250 });
+    }
+
+    bool anyOut = false;
+    for (int k = 0; k < g->players; k++) anyOut |= !Pl(g, k)->alive;
+    if (g->messageTimer > 0 || anyOut) {
+        int fs = 26, w = MeasureText(g->message, fs);
+        while (w > sw - 80 && fs > 14) w = MeasureText(g->message, fs -= 2);
+        Rectangle box = { (sw - w) / 2.0f - 16, sh / 3.0f - 10, w + 32.0f, fs + 20.0f };
+        DrawRectangleRounded(box, 0.3f, 6, (Color){ 7, 13, 16, 215 });
+        DrawRectangleRoundedLinesEx(box, 0.3f, 6, 1.5f, ColorAlpha(MINT, 0.35f));
+        DrawText(g->message, (sw - w) / 2, sh / 3, fs, MIST);
+    }
+    const char *help = g->players == 1
+        ? (HasPad(g, 0) ? "Stick move   Hold A or right stick: slime   M map   N music   F11 fullscreen"
+                        : "WASD move   Hold Space/Click: slime   M map   N music   F11 fullscreen")
+        : TextFormat("P1: %s      P2: %s      M map   N music   F11 fullscreen",
+                     HasPad(g, 0) ? "Gamepad 1" : "WASD + Space", HasPad(g, 1) ? "Gamepad 2" : "Arrows + Enter");
+    DrawText(help, 16, sh - 28, 18, ColorAlpha(MINT, 0.6f));
+}
+
+static void StartMolecule(Game *g, int molecule)
+{
+    if (g->pid[0] < 0) {
+        for (int k = 0; k < g->players; k++) g->pid[k] = SimAddPlayer(&sim, g->character[k]);
+        g->cam.target = Middle(g, NULL, NULL);
+        g->cam.offset = (Vector2){ GetScreenWidth() / 2.0f, GetScreenHeight() / 2.0f };
+    }
+    SimStartMolecule(&sim, molecule);
+    g->screen = SCREEN_PLAY;
+    g->wonTimer = 0;
+    ShowMessage(g, TextFormat("Let's build %s!  Slime particles to collect their parts.", MOLECULES[molecule].name));
+}
+
+static void DrawStarfield(int sw, int sh);
+
+/* The collection shelf: one slot per molecule, filled in once you've built it. */
+static void DrawShelf(int sw, int y)
+{
+    const int slotW = 130, n = SimCollectionCount(&sim);
+    int x0 = sw / 2 - MOLECULE_COUNT * slotW / 2;
+
+    const char *label = n == MOLECULE_COUNT ? "Your collection  5/5   Master Molecule Maker!"
+                                            : TextFormat("Your collection  %d/%d", n, MOLECULE_COUNT);
+    DrawText(label, (sw - MeasureText(label, 18)) / 2, y, 18, n == MOLECULE_COUNT ? MINT : ColorAlpha(MIST, 0.8f));
+
+    int plank = y + 90;
+    DrawRectangleRounded((Rectangle){ (float)x0 - 10, (float)plank, MOLECULE_COUNT * slotW + 20.0f, 7 }, 1, 4, ColorAlpha(MINT, 0.35f));
+    DrawRectangle(x0 - 10 + 8, plank + 7, 4, 10, ColorAlpha(MINT, 0.2f));                       /* brackets */
+    DrawRectangle(x0 + MOLECULE_COUNT * slotW + 10 - 12, plank + 7, 4, 10, ColorAlpha(MINT, 0.2f));
+
+    for (int i = 0; i < MOLECULE_COUNT; i++) {
+        Vector2 c = { x0 + i * slotW + slotW / 2.0f, plank - 34.0f };
+        if (sim.made[i]) {
+            DrawEllipse((int)c.x, plank - 2, 40, 6, ColorAlpha(MINT, 0.12f + 0.06f * sinf((float)GetTime() * 2 + i)));
+            DrawMolecule(i, c, 10, MOLECULES[i].atomCount, false);
+        } else {
+            DrawCircleLinesV(c, 18, ColorAlpha(MIST, 0.15f));
+            DrawText("?", (int)c.x - MeasureText("?", 24) / 2, (int)c.y - 12, 24, ColorAlpha(MIST, 0.25f));
+        }
+    }
+}
+
+static void UpdateDrawMoleculeSelect(Game *g, int sw, int sh)
+{
+    int *sel = &g->moleculeChoice;
+    const bool watching = g->net == NET_CLIENT;   /* the host chooses for everyone */
+    bool start = false;
+    if (watching) {
+        *sel = NetClientView().moleculeChoice % MOLECULE_COUNT;
+    } else {
+        if (IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D)) *sel = (*sel + 1) % MOLECULE_COUNT;
+        if (IsKeyPressed(KEY_LEFT)  || IsKeyPressed(KEY_A)) *sel = (*sel + MOLECULE_COUNT - 1) % MOLECULE_COUNT;
+        int nav = PadNav(g, -1);
+        if (nav) *sel = (*sel + MOLECULE_COUNT + nav) % MOLECULE_COUNT;
+        start = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE) || PadA(g, -1) || PadStart(g, -1);
+    }
+
+    const int cardW = 196, cardH = 250, gap = 14;
+    int total = MOLECULE_COUNT * cardW + (MOLECULE_COUNT - 1) * gap;
+    int x0 = (sw - total) / 2, y0 = sh / 2 - cardH / 2 - 50;
+    Vector2 mouse = GetMousePosition();
+
+    BeginDrawing();
+    ClearBackground((Color){ 9, 16, 19, 255 });
+    DrawStarfield(sw, sh);
+    const char *title = watching ? (NetClientView().dedicated ? TextFormat("Up next: %s!", MOLECULES[g->moleculeChoice].name)
+                                                              : "The host is choosing what to build...")
+                      : g->players == 1 && !g->net ? "What will you build?" : "What will you build together?";
+    DrawText(title, (sw - MeasureText(title, 40)) / 2, y0 - 80, 40, MIST);
+
+    for (int i = 0; i < MOLECULE_COUNT; i++) {
+        const MoleculeDef *m = &MOLECULES[i];
+        Rectangle card = { (float)(x0 + i * (cardW + gap)), (float)y0, (float)cardW, (float)cardH };
+        if (!watching && CheckCollisionPointRec(mouse, card)) {
+            if (GetMouseDelta().x != 0 || GetMouseDelta().y != 0) *sel = i;
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { *sel = i; start = true; }
+        }
+        bool on = i == *sel;
+        DrawRectangleRounded(card, 0.08f, 6, on ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 255 });
+        DrawRectangleRoundedLinesEx(card, 0.08f, 6, on ? 3 : 1, on ? MINT : ColorAlpha(MINT, 0.2f));
+
+        float bob = on ? sinf((float)GetTime() * 3.0f) * 4.0f : 0.0f;
+        DrawMolecule(i, (Vector2){ card.x + cardW / 2.0f, card.y + 88 + bob }, 20, m->atomCount, false);
+        int cx = (int)(card.x + cardW / 2);
+        DrawText(m->name, cx - MeasureText(m->name, 22) / 2, (int)card.y + 168, 22, MIST);
+        DrawText(m->formula, cx - MeasureText(m->formula, 20) / 2, (int)card.y + 194, 20, MINT);
+        for (int k = 0; k < 3; k++)
+            DrawCircle(cx - 18 + k * 18, (int)card.y + 230, 5, k < m->difficulty ? MINT : ColorAlpha(MINT, 0.15f));
+        if (sim.made[i]) DrawText(TextFormat("made x%d", sim.made[i]), (int)card.x + 10, (int)card.y + 10, 16, MINT);
+    }
+
+    const MoleculeDef *m = &MOLECULES[*sel];
+    int p, n, e;
+    MoleculeTotals(*sel, &p, &n, &e);
+    int iy = y0 + cardH + 30;
+    const char *l1 = TextFormat("%s:  %s", m->name, m->blurb);
+    DrawText(l1, (sw - MeasureText(l1, 24)) / 2, iy, 24, MINT);
+    const char *l2 = TextFormat("You need %d protons, %d neutrons, %d electrons and %d light to join the atoms.",
+                                p, n, e, m->bondCount);
+    DrawText(l2, (sw - MeasureText(l2, 20)) / 2, iy + 36, 20, ColorAlpha(MIST, 0.85f));
+
+    DrawShelf(sw, iy + 80);
+
+    const char *hint = watching ? (NetClientView().dedicated ? "Get ready!  Building starts in a moment." : "Get ready!  The game starts when the host picks.")
+                     : HasPad(g, -1) ? "Left/Right to choose    Enter, A or click to start building"
+                                     : "Left/Right to choose    Enter or click to start building";
+    if (g->net == NET_HOST) {
+        int friends = NetHostClientCount();
+        const char *f = friends == 0 ? "Waiting for friends to join...  (they can also join later)"
+                                     : TextFormat("%d friend%s joined!", friends, friends == 1 ? "" : "s");
+        DrawText(f, (sw - MeasureText(f, 20)) / 2, y0 - 32, 20, friends ? MINT : ColorAlpha(MIST, 0.7f));
+    }
+    DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
+    EndDrawing();
+
+    if (start) StartMolecule(g, *sel);
+}
+
+static void DrawFinale(Game *g, int sw, int sh)
+{
+    float t = (float)GetTime();
+
+    DrawRectangle(0, 0, sw, sh, (Color){ 7, 13, 16, 230 });
+
+    /* fireworks: bursts at random spots on screen, drawn with the world camera */
+    g->fireworkTimer -= GetFrameTime();
+    if (g->fireworkTimer <= 0) {
+        g->fireworkTimer = 0.1f + (rand() % 20) / 100.0f;
+        static const Color COLS[] = { { 159, 232, 219, 255 }, { 214, 120, 196, 255 }, { 150, 240, 110, 255 },
+                                      { 250, 214, 60, 255 }, { 84, 128, 236, 255 }, { 226, 76, 76, 255 } };
+        Vector2 sp = { (float)(rand() % sw), (float)(rand() % (sh * 2 / 3)) };
+        FxBurst(GetScreenToWorld2D(sp, g->cam), COLS[rand() % 6], 70, 320);
+    }
+    BeginMode2D(g->cam);
+        FxDraw();
+    EndMode2D();
+
+    int heroes[MAX_PLAYERS], nh = 0;
+    if (g->net) { for (int i = 0; i < MAX_PLAYERS; i++) if (sim.players[i].active) heroes[nh++] = sim.players[i].character; }
+    else        { for (int k = 0; k < g->players; k++) heroes[nh++] = g->character[k]; }
+    const char *t1 = nh == 1 ? "You built them all!" : nh == 2 ? "You two built them all!" : "Your team built them all!";
+    DrawText(t1, (sw - MeasureText(t1, 48)) / 2, 50, 48, MIST);
+    const char *t2 = nh == 1 ? "MASTER MOLECULE MAKER" : "MASTER MOLECULE MAKERS";
+    DrawText(t2, (sw - MeasureText(t2, 24)) / 2, 108, 24, ColorAlpha(MINT, 0.7f + 0.3f * sinf(t * 4)));
+
+    /* the five molecules orbit the heroes */
+    Vector2 c = { sw / 2.0f, sh / 2.0f + 30 };
+    float ring = 170;
+    for (int i = 0; i < MOLECULE_COUNT; i++) {
+        float a = t * 0.35f + i * 2 * PI / MOLECULE_COUNT - PI / 2;
+        Vector2 p = { c.x + cosf(a) * ring * 1.35f, c.y + sinf(a) * ring * 0.85f };
+        DrawMolecule(i, p, 14, MOLECULES[i].atomCount, false);
+        const char *name = MOLECULES[i].name;
+        DrawText(name, (int)p.x - MeasureText(name, 16) / 2, (int)p.y + 50, 16, ColorAlpha(MIST, 0.85f));
+    }
+    DrawCircleV(c, 70 + 20 * (nh - 1), ColorAlpha(MINT, 0.08f + 0.04f * sinf(t * 3)));
+    float scale = nh == 1 ? 5 : nh == 2 ? 4 : 3;
+    for (int k = 0; k < nh; k++) {
+        Texture2D hero = CharacterTexture(heroes[k]);
+        float bob = roundf(fabsf(sinf(t * 4 + k * 1.5f)) * 8);
+        float x = c.x + (k - (nh - 1) / 2.0f) * hero.width * scale * 1.2f;
+        DrawTextureEx(hero, (Vector2){ x - hero.width * scale / 2, c.y - hero.height * scale / 2 - bob }, 0, scale, WHITE);
+    }
+
+    const char *st = TextFormat("Zapped %d particles   Lit %d beacons   Explored %.1f%%",
+                                sim.zapped, sim.beaconsLit, WorldExploredPercent(&world));
+    DrawText(st, (sw - MeasureText(st, 20)) / 2, sh - 84, 20, ColorAlpha(MIST, 0.8f));
+    const char *h = g->net == NET_CLIENT ? (NetClientView().dedicated ? "Something new is coming up..." : "Waiting for the host to carry on...")
+                  : HasPad(g, -1) ? "Press Enter or A to keep exploring" : "Press Enter to keep exploring";
+    DrawText(h, (sw - MeasureText(h, 20)) / 2, sh - 48, 20, ColorAlpha(MINT, 0.6f + 0.4f * sinf(t * 4)));
+}
+
+static void DrawWin(int sw, int sh, bool pad, bool client)
+{
+    const MoleculeDef *m = &MOLECULES[sim.lab.molecule];
+    DrawRectangle(0, 0, sw, sh, (Color){ 7, 13, 16, 170 });
+    Rectangle box = { sw / 2.0f - 300, sh / 2.0f - 190, 600, 380 };
+    DrawRectangleRounded(box, 0.08f, 8, (Color){ 12, 26, 30, 240 });
+    DrawRectangleRoundedLinesEx(box, 0.08f, 8, 3, MINT);
+    const char *t1 = TextFormat("You made %s!", m->name);
+    DrawText(t1, (sw - MeasureText(t1, 40)) / 2, (int)box.y + 26, 40, MIST);
+    DrawMolecule(sim.lab.molecule, (Vector2){ sw / 2.0f, box.y + 170 + sinf((float)GetTime() * 2.5f) * 6 },
+                 30, m->atomCount, false);
+    DrawText(m->formula, (sw - MeasureText(m->formula, 30)) / 2, (int)box.y + 262, 30, MINT);
+    DrawText(m->blurb, (sw - MeasureText(m->blurb, 20)) / 2, (int)box.y + 302, 20, ColorAlpha(MIST, 0.85f));
+    const char *col = TextFormat("Collection %d/%d", SimCollectionCount(&sim), MOLECULE_COUNT);
+    DrawText(col, (int)(box.x + box.width) - MeasureText(col, 16) - 16, (int)box.y + 12, 16, ColorAlpha(MINT, 0.7f));
+    if (!client && exportPath[0]) DrawText("Saved for dewfog.com", (int)box.x + 16, (int)box.y + 12, 16, ColorAlpha(MINT, 0.7f));
+    const char *h = client ? (NetClientView().dedicated ? "Something new is coming up..." : "Waiting for the host to pick what's next...")
+                  : pad ? "Press Enter or A to build something new" : "Press Enter to build something new";
+    DrawText(h, (sw - MeasureText(h, 20)) / 2, (int)box.y + 340, 20, ColorAlpha(MINT, 0.6f + 0.4f * sinf((float)GetTime() * 4)));
+}
+
+static void DrawStarfield(int sw, int sh)
+{
+    float t = (float)GetTime();
+    for (int i = 0; i < 220; i++) {
+        unsigned h = (unsigned)i * 2654435761u;
+        float x = (float)(h % 4096) / 4096.0f * sw, y = (float)((h >> 12) % 4096) / 4096.0f * sh;
+        float a = 0.3f + 0.6f * (0.5f + 0.5f * sinf(t * (0.8f + (h >> 24) % 3) + i));
+        Color c = (i % 17 == 0) ? (Color){ 214, 120, 196, 255 } : (i % 3 == 0) ? MINT : MIST;
+        DrawCircleV((Vector2){ x, y }, (i % 13 == 0) ? 1.8f : 1.0f, ColorAlpha(c, a));
+    }
+}
+
+/* ---------- 1 or 2 players ---------- */
+
+static void UpdateDrawMode(Game *g, int sw, int sh)
+{
+    int *sel = &g->modeChoice;
+    if (IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D)) *sel = (*sel + 1) % 3;
+    if (IsKeyPressed(KEY_LEFT)  || IsKeyPressed(KEY_A)) *sel = (*sel + 2) % 3;
+    int nav = PadNav(g, -1);
+    if (nav) *sel = (*sel + 3 + nav) % 3;
+    bool start = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE) || PadA(g, -1) || PadStart(g, -1);
+    if (IsKeyPressed(KEY_ONE)   || IsKeyPressed(KEY_KP_1)) { *sel = 0; start = true; }
+    if (IsKeyPressed(KEY_TWO)   || IsKeyPressed(KEY_KP_2)) { *sel = 1; start = true; }
+    if (IsKeyPressed(KEY_THREE) || IsKeyPressed(KEY_KP_3)) { *sel = 2; start = true; }
+    while (GetCharPressed() != 0) { }   /* don't let "3" end up in the address box */
+
+    const int cardW = 280, cardH = 260, gap = 30;
+    int x0 = (sw - 3 * cardW - 2 * gap) / 2, y0 = sh / 2 - cardH / 2 - 30;
+    Vector2 mouse = GetMousePosition();
+    float t = (float)GetTime();
+
+    BeginDrawing();
+    ClearBackground((Color){ 9, 16, 19, 255 });
+    DrawStarfield(sw, sh);
+    const char *title = "How many players?";
+    DrawText(title, (sw - MeasureText(title, 40)) / 2, y0 - 80, 40, MIST);
+
+    for (int i = 0; i < 3; i++) {
+        Rectangle card = { (float)(x0 + i * (cardW + gap)), (float)y0, (float)cardW, (float)cardH };
+        if (CheckCollisionPointRec(mouse, card)) {
+            if (GetMouseDelta().x != 0 || GetMouseDelta().y != 0) *sel = i;
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { *sel = i; start = true; }
+        }
+        bool on = i == *sel;
+        DrawRectangleRounded(card, 0.08f, 6, on ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 255 });
+        DrawRectangleRoundedLinesEx(card, 0.08f, 6, on ? 3 : 1, on ? MINT : ColorAlpha(MINT, 0.2f));
+
+        int heroes = i == 0 ? 1 : i == 1 ? 2 : 3;
+        float scale = i == 2 ? 4 : 5;
+        for (int k = 0; k < heroes; k++) {
+            Texture2D tex = CharacterTexture(i == 2 ? k + 2 : k);
+            float bob = on ? roundf(fabsf(sinf(t * 5 + k * 1.5f)) * 5) : 0;
+            float spread = tex.width * scale * (i == 2 ? 1.1f : 1.2f);
+            float cx = card.x + cardW / 2.0f + (k - (heroes - 1) / 2.0f) * spread;
+            DrawTextureEx(tex, (Vector2){ cx - tex.width * scale / 2, card.y + 30 + (i == 2 ? 12 : 0) - bob }, 0, scale, WHITE);
+        }
+        if (i == 2) {   /* little signal waves above the online heroes */
+            Vector2 c = { card.x + cardW / 2.0f, card.y + 40 };
+            for (int r = 0; r < 3; r++)
+                DrawRing(c, 10.0f + r * 9, 12.0f + r * 9, 225, 315, 12,
+                         ColorAlpha(MINT, on ? 0.35f + 0.4f * (0.5f + 0.5f * sinf(t * 4 - r)) : 0.3f));
+        }
+        const char *label = i == 0 ? "1 Player" : i == 1 ? "2 Players" : "Online";
+        DrawText(label, (int)(card.x + (cardW - MeasureText(label, 30)) / 2), (int)card.y + cardH - 70, 30, MIST);
+        const char *sub = i == 0 ? "Explore on your own" : i == 1 ? "Together on this computer" : "Play with friends' computers";
+        DrawText(sub, (int)(card.x + (cardW - MeasureText(sub, 18)) / 2), (int)card.y + cardH - 34, 18, ColorAlpha(MINT, 0.8f));
+    }
+
+    if (*sel == 1) {
+        const char *l = "Share the keyboard:  Player 1 uses WASD + Space,  Player 2 uses the Arrows + Enter.";
+        DrawText(l, (sw - MeasureText(l, 20)) / 2, y0 + cardH + 30, 20, ColorAlpha(MIST, 0.85f));
+        const char *l2 = "Or plug in gamepads:  gamepad 1 is Player 1,  gamepad 2 is Player 2.";
+        DrawText(l2, (sw - MeasureText(l2, 20)) / 2, y0 + cardH + 58, 20, ColorAlpha(MIST, 0.65f));
+    } else if (*sel == 2) {
+        const char *l = "Up to 4 friends, each on their own computer.  One of you hosts, the others join.";
+        DrawText(l, (sw - MeasureText(l, 20)) / 2, y0 + cardH + 30, 20, ColorAlpha(MIST, 0.85f));
+    }
+    /* everything saved for dewfog.com, and what happened to a dropped file */
+    const char *col = saved.games == 0 ? "Games you play are saved in the exports folder, ready for dewfog.com"
+                    : TextFormat("Saved for dewfog.com:  %d molecule%s and %d atom%s from %d game%s",
+                                 saved.molecules, saved.molecules == 1 ? "" : "s", saved.atoms, saved.atoms == 1 ? "" : "s",
+                                 saved.games, saved.games == 1 ? "" : "s");
+    DrawText(col, (sw - MeasureText(col, 18)) / 2, sh - 104, 18, ColorAlpha(MIST, 0.6f));
+    const char *drop = noticeTimer > 0 ? notice : "Drop a .dewfog file here to import it";
+    DrawText(drop, (sw - MeasureText(drop, 18)) / 2, sh - 80, 18,
+             noticeTimer > 0 ? MINT : ColorAlpha(MIST, 0.4f));
+
+    int padCount = 0;
+    for (int i = 0; i < MAX_PADS; i++) padCount += pads[i].on;
+    const char *hint = padCount == 0 ? "Left/Right to choose    Enter or click to pick    N music"
+                     : TextFormat("Left/Right to choose    Enter, A or click to pick    N music      %d gamepad%s connected",
+                                  padCount, padCount == 1 ? "" : "s");
+    DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
+    EndDrawing();
+
+    if (start) {
+        g->players = *sel == 1 ? 2 : 1;
+        g->picked[0] = g->picked[1] = false;
+        g->netError[0] = 0;
+        g->screen = *sel == 2 ? SCREEN_ONLINE : SCREEN_SELECT;
+    }
+}
+
+/* ---------- online: host or join ---------- */
+
+static void UpdateDrawOnline(Game *g, int sw, int sh)
+{
+    int *sel = &g->onlineChoice;
+    bool back = PadB(g, -1);
+    bool go = PadA(g, -1) || PadStart(g, -1) || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER);
+
+    if (*sel == 1) {   /* typing the host's address */
+        int ch, len = (int)strlen(g->address);
+        while ((ch = GetCharPressed()) != 0) {
+            bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '.' || ch == ':' || ch == '-';
+            if (ok && len < (int)sizeof g->address - 1) { g->address[len++] = (char)ch; g->address[len] = 0; }
+        }
+        if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) {
+            if (len > 0) g->address[len - 1] = 0;
+            else if (IsKeyPressed(KEY_BACKSPACE)) back = true;
+        }
+        if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_LEFT)) *sel = 0;
+    } else {
+        while (GetCharPressed() != 0) { }   /* ignore typing while "Host" is highlighted */
+        if (IsKeyPressed(KEY_BACKSPACE)) back = true;
+        if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_TAB)) *sel = 1;
+    }
+    if (IsKeyPressed(KEY_TAB) && *sel == 1 && !g->address[0]) *sel = 0;
+    int nav = PadNav(g, -1);
+    if (nav) *sel = nav > 0 ? 1 : 0;
+
+    const int cardW = 360, cardH = 210, gap = 40;
+    int x0 = (sw - 2 * cardW - gap) / 2, y0 = sh / 2 - cardH / 2 - 60;
+    Vector2 mouse = GetMousePosition();
+
+    BeginDrawing();
+    ClearBackground((Color){ 9, 16, 19, 255 });
+    DrawStarfield(sw, sh);
+    const char *title = "Play online";
+    DrawText(title, (sw - MeasureText(title, 40)) / 2, y0 - 80, 40, MIST);
+
+    char addrs[4][48];
+    int addrCount = NetLocalAddresses(addrs, 4);
+
+    for (int i = 0; i < 2; i++) {
+        Rectangle card = { (float)(x0 + i * (cardW + gap)), (float)y0, (float)cardW, (float)cardH };
+        if (CheckCollisionPointRec(mouse, card)) {
+            if (GetMouseDelta().x != 0 || GetMouseDelta().y != 0) *sel = i;
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { if (*sel == i) go = true; *sel = i; }
+        }
+        bool on = i == *sel;
+        DrawRectangleRounded(card, 0.08f, 6, on ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 255 });
+        DrawRectangleRoundedLinesEx(card, 0.08f, 6, on ? 3 : 1, on ? MINT : ColorAlpha(MINT, 0.2f));
+        int cx = (int)(card.x + cardW / 2), y = (int)card.y + 24;
+        const char *label = i == 0 ? "Host a game" : "Join a game";
+        DrawText(label, cx - MeasureText(label, 30) / 2, y, 30, MIST);
+        y += 50;
+        if (i == 0) {
+            const char *a = "Friends join using your address:";
+            DrawText(a, cx - MeasureText(a, 18) / 2, y, 18, ColorAlpha(MIST, 0.75f));
+            y += 30;
+            if (addrCount == 0) {
+                const char *none = "(not connected to a network)";
+                DrawText(none, cx - MeasureText(none, 22) / 2, y, 22, ColorAlpha(PLAYER_COLOR[0], 0.9f));
+            }
+            for (int k = 0; k < addrCount && k < 2; k++, y += 30)
+                DrawText(addrs[k], cx - MeasureText(addrs[k], 26) / 2, y, 26, MINT);
+        } else {
+            const char *a = "Type the address the host sees:";
+            DrawText(a, cx - MeasureText(a, 18) / 2, y, 18, ColorAlpha(MIST, 0.75f));
+            y += 30;
+            Rectangle box = { card.x + 30, (float)y, cardW - 60.0f, 40 };
+            DrawRectangleRounded(box, 0.2f, 6, (Color){ 7, 13, 16, 255 });
+            DrawRectangleRoundedLinesEx(box, 0.2f, 6, on ? 2 : 1, ColorAlpha(MINT, on ? 0.8f : 0.3f));
+            const char *text = g->address[0] ? g->address : (on ? "" : "192.168.1.20");
+            int tw = MeasureText(text, 24);
+            DrawText(text, (int)box.x + 12, (int)box.y + 8, 24, g->address[0] ? MIST : ColorAlpha(MIST, 0.25f));
+            if (on && fmodf((float)GetTime(), 1.0f) < 0.6f) DrawRectangle((int)box.x + 14 + tw, (int)box.y + 8, 3, 24, MINT);
+        }
+    }
+
+    int iy = y0 + cardH + 30;
+    if (g->netError[0]) {
+        DrawText(g->netError, (sw - MeasureText(g->netError, 22)) / 2, iy, 22, PLAYER_COLOR[0]);
+        iy += 36;
+    }
+    const char *l1 = "Works on the same home network (Wi-Fi) right away.";
+    DrawText(l1, (sw - MeasureText(l1, 20)) / 2, iy, 20, ColorAlpha(MIST, 0.7f));
+    const char *l2 = TextFormat("Over the internet, the host's grown-up needs to open port %d on the router.", NET_PORT);
+    DrawText(l2, (sw - MeasureText(l2, 18)) / 2, iy + 28, 18, ColorAlpha(MIST, 0.5f));
+
+    const char *hint = "Left/Right to choose    Enter to go    Backspace / B: back";
+    DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
+    EndDrawing();
+
+    if (back) { g->screen = SCREEN_MODE; g->netError[0] = 0; return; }
+    if (go) {
+        if (*sel == 1 && !g->address[0]) { snprintf(g->netError, sizeof g->netError, "Type the host's address first."); return; }
+        g->net = *sel == 0 ? NET_HOST : NET_CLIENT;
+        g->netError[0] = 0;
+        g->picked[0] = false;
+        g->screen = SCREEN_SELECT;
+    }
+}
+
+/* Character picked: start hosting, or start joining. */
+static void GoOnline(Game *g)
+{
+    if (g->net == NET_HOST) {
+        if (!NetHostStart(NET_PORT, worldSeed, g->netError, sizeof g->netError)) {
+            g->net = NET_OFF;
+            g->screen = SCREEN_ONLINE;
+            return;
+        }
+        g->screen = SCREEN_MOLECULE;
+    } else {
+        if (!NetClientConnect(g->address, g->character[0], g->netError, sizeof g->netError)) {
+            g->net = NET_OFF;
+            g->screen = SCREEN_ONLINE;
+            return;
+        }
+        g->screen = SCREEN_CONNECTING;
+    }
+}
+
+/* Waiting for the host to answer, or for the first snapshot. */
+static void UpdateDrawWaiting(Game *g, int sw, int sh, const char *title, const char *sub, const char *hint)
+{
+    float t = (float)GetTime();
+    BeginDrawing();
+    ClearBackground((Color){ 9, 16, 19, 255 });
+    DrawStarfield(sw, sh);
+    DrawText(title, (sw - MeasureText(title, 36)) / 2, sh / 2 - 60, 36, MIST);
+    if (sub) DrawText(sub, (sw - MeasureText(sub, 22)) / 2, sh / 2, 22, ColorAlpha(MINT, 0.85f));
+    if (g->screen == SCREEN_CONNECTING)
+        for (int k = 0; k < 3; k++)
+            DrawCircle(sw / 2 - 24 + k * 24, sh / 2 + 60, 6, ColorAlpha(MINT, 0.3f + 0.7f * (0.5f + 0.5f * sinf(t * 5 - k))));
+    DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
+    EndDrawing();
+}
+
+/* ---------- character select ---------- */
+
+static void DrawStat(const char *label, float frac, int x, int y)
+{
+    DrawText(label, x, y, 18, ColorAlpha(MIST, 0.86f));
+    DrawRectangle(x + 90, y + 3, 160, 12, ColorAlpha(MINT, 0.12f));
+    DrawRectangle(x + 90, y + 3, (int)(160 * frac), 12, ColorAlpha(MINT, 0.9f));
+}
+
+static void DrawCharacterInfo(const CharacterDef *c, int x, int y, bool twoColumns, Color nameColor)
+{
+    DrawText(TextFormat("%s, %s", c->name, c->title), x, y, 28, nameColor);
+    DrawText(c->blurb, x, y + 34, 20, ColorAlpha(MIST, 0.8f));
+    int x2 = twoColumns ? x + 280 : x, y2 = twoColumns ? y + 70 : y + 142;
+    DrawStat("Health", c->maxHp / 8.0f,          x,  y + 70);
+    DrawStat("Speed",  (c->speed - 100) / 120.0f, x,  y + 94);
+    DrawStat("Sight",  c->reveal / 13.0f,        x,  y + 118);
+    DrawStat("Slime",  c->damage / 2.0f,         x2, y2);
+    DrawStat("Range",  c->reach / 66.0f,         x2, y2 + 24);
+    DrawStat("Attack", 0.26f / c->cooldown,      x2, y2 + 48);
+}
+
+static void UpdateDrawSelect(Game *g, int sw, int sh)
+{
+    const bool duo = g->players == 2;
+    /* solo: either key set moves the one cursor; duo: WASD+Space for P1, arrows+Enter for P2 */
+    static const int LEFT[2][2]  = { { KEY_A, KEY_LEFT },   { KEY_LEFT, -1 } };
+    static const int RIGHT[2][2] = { { KEY_D, KEY_RIGHT },  { KEY_RIGHT, -1 } };
+    static const int PICK[2][2]  = { { KEY_SPACE, KEY_ENTER }, { KEY_ENTER, KEY_KP_ENTER } };
+    static const int LEFT_DUO0[2]  = { KEY_A, -1 }, RIGHT_DUO0[2] = { KEY_D, -1 }, PICK_DUO0[2] = { KEY_SPACE, -1 };
+
+    for (int k = 0; k < g->players; k++) {
+        const int *l = duo && k == 0 ? LEFT_DUO0  : LEFT[k];
+        const int *r = duo && k == 0 ? RIGHT_DUO0 : RIGHT[k];
+        const int *p = duo && k == 0 ? PICK_DUO0  : PICK[k];
+        int *ch = &g->character[k];
+        int nav = PadNav(g, k);
+        if (!g->picked[k] && (AnyPressed(r, 2) || nav > 0)) *ch = (*ch + 1) % CHARACTER_COUNT;
+        if (!g->picked[k] && (AnyPressed(l, 2) || nav < 0)) *ch = (*ch + CHARACTER_COUNT - 1) % CHARACTER_COUNT;
+        if (AnyPressed(p, 2) || PadA(g, k)) g->picked[k] = !g->picked[k];   /* press again to change your mind */
+        if (PadB(g, k)) {   /* B: un-pick, or go back if you hadn't picked */
+            if (g->picked[k]) g->picked[k] = false;
+            else { g->screen = g->net ? SCREEN_ONLINE : SCREEN_MODE; g->net = NET_OFF; return; }
+        }
+    }
+    if (IsKeyPressed(KEY_BACKSPACE)) { g->screen = g->net ? SCREEN_ONLINE : SCREEN_MODE; g->net = NET_OFF; return; }
+
+    const int scale = 5, cardW = 20 * scale + 30, cardH = 24 * scale + 60, gap = 16;
+    int total = CHARACTER_COUNT * cardW + (CHARACTER_COUNT - 1) * gap;
+    int x0 = (sw - total) / 2, y0 = sh / 2 - cardH / 2 - 60;
+    Vector2 mouse = GetMousePosition();
+
+    BeginDrawing();
+    ClearBackground((Color){ 9, 16, 19, 255 });
+    DrawStarfield(sw, sh);
+    const char *title = duo ? "Choose your adventurers" : "Choose your adventurer";
+    DrawText(title, (sw - MeasureText(title, 40)) / 2, y0 - 80, 40, MIST);
+
+    for (int i = 0; i < CHARACTER_COUNT; i++) {
+        Rectangle card = { (float)(x0 + i * (cardW + gap)), (float)y0, (float)cardW, (float)cardH };
+        if (CheckCollisionPointRec(mouse, card) && !g->picked[0]) {   /* the mouse belongs to player 1 */
+            if (GetMouseDelta().x != 0 || GetMouseDelta().y != 0) g->character[0] = i;
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { g->character[0] = i; g->picked[0] = true; }
+        }
+        int who = -1, count = 0;
+        for (int k = 0; k < g->players; k++) if (g->character[k] == i) { who = k; count++; }
+        bool sel = who >= 0;
+        Color edge = !sel ? ColorAlpha(MINT, 0.2f) : duo ? PLAYER_COLOR[who] : MINT;
+        DrawRectangleRounded(card, 0.08f, 6, sel ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 255 });
+        DrawRectangleRoundedLinesEx(card, 0.08f, 6, sel ? 3 : 1, edge);
+        if (count == 2)   /* both on the same card: second outline in player 1's colour */
+            DrawRectangleRoundedLinesEx((Rectangle){ card.x - 5, card.y - 5, card.width + 10, card.height + 10 }, 0.08f, 6, 3, PLAYER_COLOR[0]);
+
+        Texture2D tex = CharacterTexture(i);
+        bool locked = sel && g->picked[who];
+        float bob = sel && !locked ? roundf(sinf((float)GetTime() * 5.0f) * 4.0f) : 0.0f;
+        DrawTextureEx(tex, (Vector2){ card.x + 15, card.y + 12 + bob }, 0, (float)scale, WHITE);
+        const char *name = CHARACTERS[i].name;
+        DrawText(name, (int)(card.x + (cardW - MeasureText(name, 20)) / 2), (int)(card.y + cardH - 36), 20, MIST);
+
+        if (duo) {   /* "P1" / "P2" badges above the card, with a tick once locked in */
+            int bx = (int)card.x + 6;
+            for (int k = 0; k < 2; k++) {
+                if (g->character[k] != i) continue;
+                const char *b = g->picked[k] ? TextFormat("P%d ready", k + 1) : TextFormat("P%d", k + 1);
+                DrawText(b, bx, (int)card.y - 24, 18, PLAYER_COLOR[k]);
+                bx += MeasureText(b, 18) + 10;
+            }
+        }
+    }
+
+    int iy = y0 + cardH + 30;
+    if (!duo) {
+        DrawCharacterInfo(&CHARACTERS[g->character[0]], sw / 2 - 260, iy, true, MINT);
+    } else {
+        for (int k = 0; k < 2; k++)
+            DrawCharacterInfo(&CHARACTERS[g->character[k]], k == 0 ? sw / 2 - 420 : sw / 2 + 80, iy, false, PLAYER_COLOR[k]);
+    }
+
+    const char *hint = duo ? "P1: A/D + Space      P2: Left/Right + Enter      Gamepads: stick + A      Backspace / B: back"
+                           : "Left/Right to choose    Enter, A or click to begin    Backspace / B: back    N music";
+    DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
+    EndDrawing();
+
+    bool ready = true;
+    for (int k = 0; k < g->players; k++) ready &= g->picked[k];
+    if (ready) {
+        if (g->net) GoOnline(g);
+        else g->screen = SCREEN_MOLECULE;
+    }
+}
+
+/* ---------- online, every frame ---------- */
+
+/* Throw away the world and game and make a new one: a fresh random one, or the host's. */
+static void NewWorld(unsigned seed)
+{
+    worldSeed = seed;
+    WorldUnloadGraphics(&world);
+    WorldGenerate(&world, seed);
+    WorldInitGraphics(&world);
+    srand(seed ^ 0x9e3779b9u);
+    SimInit(&sim, &world);
+    StartRecording(seed);
+    FxClear();
+}
+
+/* Keep who is playing and their choices; forget everything about the last game. */
+static void ResetGame(Game *g)
+{
+    Game keep = *g;
+    memset(g, 0, sizeof *g);
+    g->players = keep.players;
+    g->modeChoice = keep.modeChoice;
+    g->onlineChoice = keep.onlineChoice;
+    memcpy(g->character, keep.character, sizeof g->character);
+    memcpy(g->address, keep.address, sizeof g->address);
+    memcpy(g->netError, keep.netError, sizeof g->netError);
+    g->pid[0] = g->pid[1] = -1;
+    g->cam = (Camera2D){ .target = sim.spawn, .offset = { GetScreenWidth() / 2.0f, GetScreenHeight() / 2.0f }, .zoom = MAX_ZOOM };
+}
+
+/* Say who arrived and who left. */
+static void Roster(Game *g)
+{
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        bool on = sim.players[i].active;
+        if (on == g->knownActive[i]) continue;
+        g->knownActive[i] = on;
+        if (i == g->pid[0]) continue;
+        const char *name = CHARACTERS[sim.players[i].character].name;
+        ShowMessage(g, on ? TextFormat("%s joined the game!", name) : TextFormat("%s left the game.", name));
+    }
+}
+
+static void NetFrame(Game *g, float dt)
+{
+    if (g->net == NET_HOST) {
+        NetHostPoll(&sim);
+        NetView v = { g->screen == SCREEN_PLAY ? NET_VIEW_PLAYING : NET_VIEW_CHOOSING, g->moleculeChoice, 0 };
+        NetHostSend(&sim, &v, dt);
+        Roster(g);
+        return;
+    }
+    if (g->net != NET_CLIENT) return;
+
+    sim.eventCount = 0;   /* events arrive with snapshots */
+    NetClientResult r;
+    while ((r = NetClientPoll(&sim, g->netError, sizeof g->netError)) != NETC_NOTHING) {
+        if (r == NETC_WELCOME) {
+            NewWorld(NetClientSeed());   /* the host's asteroid, made from the same seed */
+            sim.rec = NULL;              /* the host records this game, for everyone */
+            int net = g->net;
+            Screen screen = g->screen;
+            ResetGame(g);
+            g->net = net;
+            g->screen = screen;
+            g->pid[0] = NetClientPlayer();
+        } else if (r == NETC_SNAPSHOT && !g->synced) {
+            g->synced = true;
+            for (int i = 0; i < MAX_PLAYERS; i++) g->knownActive[i] = sim.players[i].active;   /* no hello for everyone */
+        } else if (r == NETC_FAILED) {
+            g->net = NET_OFF;
+            g->screen = SCREEN_ONLINE;
+            return;
+        } else if (r == NETC_LOST) {
+            g->net = NET_OFF;
+            g->screen = SCREEN_LOST;
+            return;
+        }
+    }
+    if (!g->synced) return;
+    Roster(g);
+
+    /* follow the host between choosing and playing */
+    NetView v = NetClientView();
+    if (v.screen == NET_VIEW_PLAYING && g->screen != SCREEN_PLAY) {
+        g->screen = SCREEN_PLAY;
+        g->wonTimer = 0;
+        g->cam.target = Pl(g, 0)->pos;
+        ShowMessage(g, TextFormat("Let's build %s!  Slime particles to collect their parts.", MOLECULES[sim.lab.molecule].name));
+    } else if (v.screen == NET_VIEW_CHOOSING && g->screen != SCREEN_MOLECULE) {
+        if (g->finale) { g->finale = false; g->finaleShown = true; }
+        g->screen = SCREEN_MOLECULE;
+    }
+}
+
+/* ---------- main loop ---------- */
+
+int main(void)
+{
+    SetTraceLogLevel(LOG_WARNING);
+    SetConfigFlags(FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
+    InitWindow(1280, 720, "Dewfog");
+    SetTargetFPS(60);
+
+    /* background music: intro_tune.mp3 next to the executable, looped */
+    InitAudioDevice();
+    Music music = LoadMusicStream(TextFormat("%sintro_tune.mp3", GetApplicationDirectory()));
+    bool haveMusic = IsMusicValid(music), musicOn = true;
+    SfxLoad();
+    if (haveMusic) { music.looping = true; SetMusicVolume(music, 0.6f); PlayMusicStream(music); }
+
+    unsigned seed = (unsigned)time(NULL);
+    srand(seed);
+    WorldGenerate(&world, seed);
+    WorldInitGraphics(&world);
+    CharactersLoad();
+    ParticlesLoad();
+    srand(seed ^ 0x9e3779b9u);
+    worldSeed = seed;
+
+    SimInit(&sim, &world);
+    StartRecording(seed);
+    RefreshSaved();
+    static Game g;   /* zero-initialised */
+    g.players = 1;
+    g.pid[0] = g.pid[1] = -1;
+    g.character[1] = 1;   /* player 2 starts on a different card */
+    g.cam = (Camera2D){ .target = sim.spawn, .zoom = MAX_ZOOM };
+
+    while (!WindowShouldClose()) {
+        float dt = GetFrameTime();
+        if (dt > 0.05f) dt = 0.05f;
+        int sw = GetScreenWidth(), sh = GetScreenHeight();
+        if (IsKeyPressed(KEY_F11)) ToggleFullscreen();
+        PadsUpdate();
+        if (haveMusic) {
+            if (IsKeyPressed(KEY_N)) {
+                musicOn = !musicOn;
+                if (musicOn) ResumeMusicStream(music); else PauseMusicStream(music);
+            }
+            UpdateMusicStream(music);
+        }
+
+        NetFrame(&g, dt);
+        HandleDrops(&g);
+        if (noticeTimer > 0) noticeTimer -= dt;
+
+        if (g.screen == SCREEN_MODE)     { UpdateDrawMode(&g, sw, sh);           continue; }
+        if (g.screen == SCREEN_ONLINE)   { UpdateDrawOnline(&g, sw, sh);         continue; }
+        if (g.screen == SCREEN_SELECT)   { UpdateDrawSelect(&g, sw, sh);         continue; }
+        if (g.screen == SCREEN_MOLECULE) { UpdateDrawMoleculeSelect(&g, sw, sh); continue; }
+        if (g.screen == SCREEN_CONNECTING) {
+            UpdateDrawWaiting(&g, sw, sh, TextFormat("Joining %s", g.address),
+                              NetClientConnected() ? "Getting the world ready..." : "Saying hello to the host...",
+                              "Backspace / B: cancel");
+            if (IsKeyPressed(KEY_BACKSPACE) || PadB(&g, -1)) {
+                NetClientStop();
+                NewWorld((unsigned)time(NULL));
+                ResetGame(&g);
+                g.screen = SCREEN_ONLINE;
+            }
+            continue;
+        }
+        if (g.screen == SCREEN_LOST) {
+            UpdateDrawWaiting(&g, sw, sh, "The online game ended", g.netError, "Press Enter to go back");
+            if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || PadA(&g, -1) || PadStart(&g, -1)) {
+                NewWorld((unsigned)time(NULL));
+                g.netError[0] = 0;
+                ResetGame(&g);
+                g.screen = SCREEN_MODE;
+            }
+            continue;
+        }
+
+        if (Won() && g.net != NET_CLIENT) {   /* online, the host decides when to move on */
+            g.wonTimer += dt;
+            /* a short pause first, so someone still holding Enter to shoot doesn't skip it */
+            if (g.wonTimer > 0.8f && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || PadA(&g, -1) || PadStart(&g, -1))) {
+                if (g.finale) { g.finale = false; g.finaleShown = true; }
+                g.screen = SCREEN_MOLECULE;
+                continue;
+            }
+        }
+
+        if (IsKeyPressed(KEY_M)) g.bigMap = !g.bigMap;
+
+        PlayerInput inputs[MAX_PLAYERS] = { 0 };
+        for (int k = 0; k < g.players; k++) inputs[g.pid[k]] = ReadInput(&g, k, sw, sh);
+        if (g.net == NET_CLIENT) {
+            NetClientSendInput(&sim, &inputs[g.pid[0]], dt);   /* we move right away; the host has the final say */
+            NetClientInterpolate(&sim, dt);
+        } else {
+            NetHostInputs(inputs);   /* friends' input (does nothing offline) */
+            SimStep(&sim, inputs, dt);
+            NetHostQueueEvents(&sim);
+        }
+        HandleEvents(&g);
+        for (int k = 0; k < g.players; k++)
+            if (Pl(&g, k)->alive) WorldReveal(&world, Pl(&g, k)->pos, CHARACTERS[g.character[k]].reveal);
+        if (sim.building) CheckDiscoveries(&g);
+        for (int k = 0; k < g.players; k++) if (inputs[g.pid[k]].respawn) g.messageTimer = 0;
+        FxUpdate(dt);
+        if (g.messageTimer > 0) g.messageTimer -= dt;
+
+        /* camera: follow the middle of the team, zooming out to fit everyone */
+        float spanX, spanY;
+        Vector2 mid = Middle(&g, &spanX, &spanY);
+        float zoom = MAX_ZOOM;
+        Vector2 offset = { sw / 2.0f, sh / 2.0f };
+        if (g.players > 1) {
+            Rectangle view = PlayArea(sw, sh);
+            zoom = Clamp(fminf(view.width / (spanX + FRAME_X), view.height / (spanY + FRAME_Y)), 0.5f, MAX_ZOOM);
+            offset = (Vector2){ view.x + view.width / 2, view.y + view.height / 2 };
+        }
+        float follow = 1.0f - powf(0.0005f, dt);
+        g.cam.offset = Vector2Lerp(g.cam.offset, offset, follow);
+        g.cam.target = Vector2Lerp(g.cam.target, mid, follow);
+        g.cam.zoom = Lerp(g.cam.zoom, zoom, 1.0f - powf(0.02f, dt));
+
+        BeginDrawing();
+        ClearBackground((Color){ 9, 16, 19, 255 });
+        BeginMode2D(g.cam);
+            WorldDraw(&world, g.cam, sw, sh);
+            DrawPools(g.cam, sw, sh);
+            DrawLinks();
+            for (int i = 0; i < MAX_ENEMIES; i++) EntityDraw(&sim.enemies[i]);
+            for (int i = 0; i < MAX_PLAYERS; i++) if (sim.players[i].active) EntityDraw(&sim.players[i].e);
+            DrawPlayerTags(&g);
+            DrawShots();
+            FxDraw();
+        EndMode2D();
+        bool allOut = true;
+        for (int k = 0; k < g.players; k++) allOut &= !Pl(&g, k)->alive;
+        if (allOut) DrawRectangle(0, 0, sw, sh, (Color){ 90, 20, 70, 90 });
+        DrawHud(&g, sw, sh);
+        if (g.finale)   DrawFinale(&g, sw, sh);
+        else if (Won()) DrawWin(sw, sh, HasPad(&g, -1), g.net == NET_CLIENT);
+        EndDrawing();
+    }
+
+    NetHostStop();
+    NetClientStop();
+    if (haveMusic) UnloadMusicStream(music);
+    SfxUnload();
+    CloseAudioDevice();
+    ParticlesUnload();
+    CharactersUnload();
+    WorldUnloadGraphics(&world);
+    CloseWindow();
+    return 0;
+}

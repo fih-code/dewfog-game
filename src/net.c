@@ -1,0 +1,642 @@
+#include "net.h"
+#include "characters.h"
+#include "replay.h"   /* DEWFOG_RULES: everyone online must play by the same rules */
+#include "raymath.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ---------- wire format ----------
+ * Every message: u32 length (of what follows), u8 type, payload.
+ * Structs are sent as raw bytes, so both computers must run the same build of the
+ * game; NET_VERSION mixes in the struct sizes so a mismatch is caught at hello. */
+
+#define NET_MAGIC    0x444e4c57u   /* "WLND" */
+#define NET_VERSION  (DEWFOG_RULES ^ 2u ^ ((unsigned)sizeof(Entity) << 8) ^ ((unsigned)sizeof(SimPlayer) << 16) \
+                        ^ ((unsigned)sizeof(Shot) << 4) ^ ((unsigned)sizeof(Lab) << 20) ^ ((unsigned)sizeof(SimEvent) << 24))
+
+enum { MSG_HELLO = 1, MSG_WELCOME, MSG_REJECT, MSG_INPUT, MSG_SNAPSHOT };
+
+#define IN_CAP        (64 * 1024)
+#define OUT_CAP       (256 * 1024)
+#define BACKLOG_SKIP  (64 * 1024)   /* skip snapshots for a client this far behind */
+#define SNAP_INTERVAL (1.0f / 30.0f)
+#define MAX_QUEUED    255
+#define MAX_MSG       (60 * 1024)
+
+/* Inputs are numbered so the client knows which ones a snapshot already includes. */
+typedef struct { unsigned seq; PlayerInput in; } InputMsg;
+#define INPUT_QUEUE 8   /* more waiting than this: the oldest are skipped to catch up */
+
+typedef struct {
+    int fd;
+    bool used, welcomed;
+    unsigned char in[IN_CAP];
+    int inLen;
+    unsigned char out[OUT_CAP];
+    int outLen;
+    int player;              /* sim index, -1 before hello */
+    PlayerInput input;
+    bool respawn;            /* latched until the sim uses it */
+    InputMsg queue[INPUT_QUEUE];   /* inputs waiting to be used, one per sim step */
+    int queued;
+    unsigned appliedSeq;     /* newest input the sim has used, told back in snapshots */
+} Conn;
+
+static void SetNonBlocking(int fd)
+{
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+}
+
+static void ConnClose(Conn *c)
+{
+    if (c->fd >= 0) close(c->fd);
+    c->fd = -1;
+    c->used = false;
+}
+
+/* Queue a message. Returns false if the connection's buffer is full. */
+static bool ConnQueue(Conn *c, int type, const void *data, int len)
+{
+    if (c->outLen + 5 + len > OUT_CAP) return false;
+    unsigned n = (unsigned)len + 1;
+    memcpy(c->out + c->outLen, &n, 4);
+    c->out[c->outLen + 4] = (unsigned char)type;
+    if (len) memcpy(c->out + c->outLen + 5, data, (size_t)len);
+    c->outLen += 5 + len;
+    return true;
+}
+
+/* Send what we can. Returns false if the connection broke. */
+static bool ConnFlush(Conn *c)
+{
+    while (c->outLen > 0) {
+        ssize_t n = send(c->fd, c->out, (size_t)c->outLen, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+        memmove(c->out, c->out + n, (size_t)(c->outLen - n));
+        c->outLen -= (int)n;
+    }
+    return true;
+}
+
+/* Read what has arrived. Returns false if the other side closed or broke. */
+static bool ConnRead(Conn *c)
+{
+    for (;;) {
+        if (c->inLen == IN_CAP) return false;   /* a message larger than we allow */
+        ssize_t n = recv(c->fd, c->in + c->inLen, (size_t)(IN_CAP - c->inLen), MSG_DONTWAIT);
+        if (n > 0) { c->inLen += (int)n; continue; }
+        if (n == 0) return false;
+        return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+    }
+}
+
+/* Take the next whole message, if there is one. Returns its type, 0 if none, -1 if garbage.
+   `*data` stays valid until ConnConsume. */
+static int ConnNext(Conn *c, const unsigned char **data, int *len)
+{
+    if (c->inLen < 5) return 0;
+    unsigned n;
+    memcpy(&n, c->in, 4);
+    if (n < 1 || n > MAX_MSG) return -1;
+    if ((unsigned)c->inLen < 4 + n) return 0;
+    *data = c->in + 5;
+    *len = (int)n - 1;
+    return c->in[4];
+}
+
+static void ConnConsume(Conn *c)
+{
+    unsigned n;
+    memcpy(&n, c->in, 4);
+    memmove(c->in, c->in + 4 + n, (size_t)(c->inLen - 4 - (int)n));
+    c->inLen -= 4 + (int)n;
+}
+
+typedef struct { unsigned magic, version; int character; } Hello;
+typedef struct { unsigned magic, version, seed; int player; } Welcome;
+
+/* ---------- snapshots ---------- */
+
+typedef struct {
+    NetView view;
+    float time;
+    SimPlayer players[MAX_PLAYERS];
+    Lab lab;
+    bool building;
+    int quarks, made[MOLECULE_COUNT], zapped, beaconsLit;
+    Vector2 spawn;
+    unsigned shrinesFound;   /* bit per beacon */
+    unsigned ack[MAX_PLAYERS];   /* per player: last input number already applied */
+} SnapHeader;
+
+typedef struct { unsigned char *p; int len, cap; } Writer;
+
+static void Put(Writer *w, const void *data, int len)
+{
+    if (w->len + len > w->cap) return;   /* sized so this can't happen */
+    memcpy(w->p + w->len, data, (size_t)len);
+    w->len += len;
+}
+
+typedef struct { const unsigned char *p; int len, pos; bool bad; } Reader;
+
+static void Get(Reader *r, void *out, int len)
+{
+    if (r->bad || r->pos + len > r->len) { r->bad = true; memset(out, 0, (size_t)len); return; }
+    memcpy(out, r->p + r->pos, (size_t)len);
+    r->pos += len;
+}
+
+/* ================= host ================= */
+
+static struct {
+    bool on;
+    int listenFd;
+    unsigned seed;
+    Conn conns[MAX_PLAYERS];
+    SimEvent queued[MAX_QUEUED];
+    int queuedCount;
+    float sendTimer;
+} host = { .listenFd = -1 };
+
+bool NetHostStart(int port, unsigned worldSeed, char *err, int errLen)
+{
+    NetHostStop();
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { snprintf(err, (size_t)errLen, "Could not open a network socket."); return false; }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((unsigned short)port), .sin_addr.s_addr = htonl(INADDR_ANY) };
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 4) < 0) {
+        snprintf(err, (size_t)errLen, "Port %d is busy. Is another game already hosting?", port);
+        close(fd);
+        return false;
+    }
+    SetNonBlocking(fd);
+    host.on = true;
+    host.listenFd = fd;
+    host.seed = worldSeed;
+    host.queuedCount = 0;
+    host.sendTimer = 0;
+    for (int i = 0; i < MAX_PLAYERS; i++) host.conns[i] = (Conn){ .fd = -1, .player = -1 };
+    return true;
+}
+
+void NetHostStop(void)
+{
+    if (!host.on) return;
+    for (int i = 0; i < MAX_PLAYERS; i++) if (host.conns[i].used) ConnClose(&host.conns[i]);
+    close(host.listenFd);
+    host.listenFd = -1;
+    host.on = false;
+}
+
+int NetHostClientCount(void)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_PLAYERS; i++) n += host.conns[i].used && host.conns[i].welcomed;
+    return n;
+}
+
+static void HostDrop(Sim *s, Conn *c)
+{
+    if (c->player >= 0) SimRemovePlayer(s, c->player);
+    ConnClose(c);
+}
+
+static void HostHandle(Sim *s, Conn *c, int type, const unsigned char *data, int len)
+{
+    if (type == MSG_HELLO && !c->welcomed && len == (int)sizeof(Hello)) {
+        Hello h;
+        memcpy(&h, data, sizeof h);
+        if (h.magic != NET_MAGIC || h.version != NET_VERSION) {
+            const char *why = "Your game is a different version from the host's. Use the same version on both computers.";
+            ConnQueue(c, MSG_REJECT, why, (int)strlen(why) + 1);
+            return;
+        }
+        int character = h.character >= 0 && h.character < CHARACTER_COUNT ? h.character : 0;
+        int id = SimAddPlayer(s, character);
+        if (id < 0) {
+            const char *why = "That game is full (4 players).";
+            ConnQueue(c, MSG_REJECT, why, (int)strlen(why) + 1);
+            return;
+        }
+        c->player = id;
+        c->welcomed = true;
+        Welcome w = { NET_MAGIC, NET_VERSION, host.seed, id };
+        ConnQueue(c, MSG_WELCOME, &w, sizeof w);
+    } else if (type == MSG_INPUT && c->welcomed && len == (int)sizeof(InputMsg)) {
+        InputMsg m;
+        memcpy(&m, data, sizeof m);
+        if (Vector2Length(m.in.move) > 1) m.in.move = Vector2Normalize(m.in.move);
+        if (m.in.respawn) c->respawn = true;
+        if (c->queued == INPUT_QUEUE) {   /* host running slower than the client: drop the oldest */
+            memmove(c->queue, c->queue + 1, sizeof c->queue[0] * (INPUT_QUEUE - 1));
+            c->queued--;
+        }
+        c->queue[c->queued++] = m;
+    }
+}
+
+void NetHostPoll(Sim *s)
+{
+    if (!host.on) return;
+    for (;;) {   /* new arrivals */
+        int fd = accept(host.listenFd, NULL, NULL);
+        if (fd < 0) break;
+        Conn *slot = NULL;
+        for (int i = 0; i < MAX_PLAYERS && !slot; i++) if (!host.conns[i].used) slot = &host.conns[i];
+        if (!slot) { close(fd); continue; }
+        SetNonBlocking(fd);
+        *slot = (Conn){ .fd = fd, .used = true, .player = -1 };
+    }
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        Conn *c = &host.conns[i];
+        if (!c->used) continue;
+        if (!ConnRead(c)) { HostDrop(s, c); continue; }
+        const unsigned char *data;
+        int len, type;
+        while ((type = ConnNext(c, &data, &len)) > 0) {
+            HostHandle(s, c, type, data, len);
+            ConnConsume(c);
+        }
+        if (type < 0 || !ConnFlush(c)) HostDrop(s, c);
+    }
+}
+
+void NetHostInputs(PlayerInput inputs[MAX_PLAYERS])
+{
+    if (!host.on) return;
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        Conn *c = &host.conns[i];
+        if (!c->used || !c->welcomed) continue;
+        /* one input per step, the same steps the client predicted with; if none
+           arrived this frame, keep doing the last one */
+        if (c->queued > 0) {
+            c->input = c->queue[0].in;
+            c->appliedSeq = c->queue[0].seq;
+            memmove(c->queue, c->queue + 1, sizeof c->queue[0] * (size_t)(c->queued - 1));
+            c->queued--;
+        }
+        inputs[c->player] = c->input;
+        inputs[c->player].respawn = c->respawn;
+        c->respawn = false;
+    }
+}
+
+void NetHostQueueEvents(const Sim *s)
+{
+    if (!host.on) return;
+    for (int i = 0; i < s->eventCount && host.queuedCount < MAX_QUEUED; i++)
+        host.queued[host.queuedCount++] = s->events[i];
+}
+
+void NetHostSend(const Sim *s, const NetView *view, float dt)
+{
+    if (!host.on) return;
+    host.sendTimer -= dt;
+    if (host.sendTimer > 0) return;
+    host.sendTimer += SNAP_INTERVAL;
+    if (host.sendTimer < 0) host.sendTimer = 0;
+
+    static unsigned char buf[MAX_MSG];
+    Writer w = { buf, 0, sizeof buf };
+    SnapHeader h = { .view = *view, .time = s->time, .lab = s->lab, .building = s->building, .quarks = s->quarks,
+                     .zapped = s->zapped, .beaconsLit = s->beaconsLit, .spawn = s->spawn };
+    memcpy(h.players, s->players, sizeof h.players);
+    memcpy(h.made, s->made, sizeof h.made);
+    for (int i = 0; i < s->world->shrineCount; i++) if (s->world->shrines[i].found) h.shrinesFound |= 1u << i;
+    for (int i = 0; i < MAX_PLAYERS; i++)
+        if (host.conns[i].used && host.conns[i].welcomed) h.ack[host.conns[i].player] = host.conns[i].appliedSeq;
+    Put(&w, &h, sizeof h);
+
+    unsigned char n = 0;
+    for (int i = 0; i < MAX_ENEMIES; i++) n += s->enemies[i].alive;
+    Put(&w, &n, 1);
+    for (unsigned char i = 0; i < MAX_ENEMIES; i++) {
+        if (!s->enemies[i].alive) continue;
+        Put(&w, &i, 1);
+        Put(&w, &s->enemies[i], sizeof(Entity));
+    }
+    n = 0;
+    for (int i = 0; i < MAX_SHOTS; i++) n += s->shots[i].alive;
+    Put(&w, &n, 1);
+    for (unsigned char i = 0; i < MAX_SHOTS; i++) {
+        if (!s->shots[i].alive) continue;
+        Put(&w, &i, 1);
+        Put(&w, &s->shots[i], sizeof(Shot));
+    }
+    n = (unsigned char)host.queuedCount;
+    Put(&w, &n, 1);
+    Put(&w, host.queued, host.queuedCount * (int)sizeof(SimEvent));
+    host.queuedCount = 0;
+
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        Conn *c = &host.conns[i];
+        if (!c->used || !c->welcomed || c->outLen > BACKLOG_SKIP) continue;
+        ConnQueue(c, MSG_SNAPSHOT, buf, w.len);
+        ConnFlush(c);   /* a broken connection is noticed by the next poll */
+    }
+}
+
+int NetLocalAddresses(char out[][48], int max)
+{
+    struct ifaddrs *list, *a;
+    int n = 0;
+    if (getifaddrs(&list) < 0) return 0;
+    for (a = list; a && n < max; a = a->ifa_next) {
+        if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET) continue;
+        struct in_addr ip = ((struct sockaddr_in *)a->ifa_addr)->sin_addr;
+        if ((ntohl(ip.s_addr) >> 24) == 127) continue;   /* skip "this computer only" */
+        inet_ntop(AF_INET, &ip, out[n], 48);
+        n++;
+    }
+    freeifaddrs(list);
+    return n;
+}
+
+/* ================= client ================= */
+
+#define HIST 256              /* about 4 seconds of inputs at 60 frames a second */
+#define SNAP_FIX_DIST 120.0f  /* further off than this: jump instead of sliding */
+
+static struct {
+    bool on, connecting, welcomed;
+    Conn conn;
+    double connectStarted;
+    int character;
+    unsigned seed;
+    int player;
+    NetView view;
+    /* interpolation: draw positions slide from `from` to `to` over one snapshot */
+    Vector2 fromP[MAX_PLAYERS], toP[MAX_PLAYERS];
+    Vector2 fromE[MAX_ENEMIES], toE[MAX_ENEMIES];
+    Vector2 fromS[MAX_SHOTS], toS[MAX_SHOTS];
+    float blend;
+    /* prediction: our own player moves the moment we press a key. Inputs the host
+       hasn't used yet are kept and replayed on top of every snapshot. */
+    struct { unsigned seq; PlayerInput in; float dt; } hist[HIST];
+    unsigned nextSeq;
+    Entity pred;          /* where we think we are */
+    bool predValid;
+    Vector2 smooth;       /* leftover correction, faded out so fixes don't jump */
+} cl = { .conn = { .fd = -1 } };
+
+static double Now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+bool NetClientConnect(const char *address, int character, char *err, int errLen)
+{
+    NetClientStop();
+    char hostName[128];
+    int port = NET_PORT;
+    snprintf(hostName, sizeof hostName, "%s", address);
+    char *colon = strrchr(hostName, ':');
+    if (colon) { *colon = 0; port = atoi(colon + 1); }
+    if (!hostName[0] || port <= 0 || port > 65535) {
+        snprintf(err, (size_t)errLen, "Type the host's address, like 192.168.1.20");
+        return false;
+    }
+
+    struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *res;
+    char portText[16];
+    snprintf(portText, sizeof portText, "%d", port);
+    if (getaddrinfo(hostName, portText, &hints, &res) != 0) {
+        snprintf(err, (size_t)errLen, "Couldn't find a computer called \"%s\".", hostName);
+        return false;
+    }
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) { freeaddrinfo(res); snprintf(err, (size_t)errLen, "Could not open a network socket."); return false; }
+    SetNonBlocking(fd);
+    int r = connect(fd, res->ai_addr, res->ai_addrlen);
+    freeaddrinfo(res);
+    if (r < 0 && errno != EINPROGRESS) {
+        close(fd);
+        snprintf(err, (size_t)errLen, "Couldn't reach %s.", address);
+        return false;
+    }
+    cl.on = true;
+    cl.connecting = true;
+    cl.welcomed = false;
+    cl.conn = (Conn){ .fd = fd, .used = true, .player = -1 };
+    cl.connectStarted = Now();
+    cl.character = character;
+    cl.nextSeq = 1;
+    cl.predValid = false;
+    cl.smooth = (Vector2){ 0 };
+    return true;
+}
+
+void NetClientStop(void)
+{
+    if (!cl.on) return;
+    ConnClose(&cl.conn);
+    cl.on = cl.connecting = cl.welcomed = false;
+}
+
+bool     NetClientConnected(void) { return cl.on && cl.welcomed; }
+unsigned NetClientSeed(void)      { return cl.seed; }
+int      NetClientPlayer(void)    { return cl.player; }
+NetView  NetClientView(void)      { return cl.view; }
+
+void NetClientSendInput(Sim *s, const PlayerInput *in, float dt)
+{
+    if (!cl.welcomed) return;
+    InputMsg m = { cl.nextSeq++, *in };
+    ConnQueue(&cl.conn, MSG_INPUT, &m, sizeof m);
+    ConnFlush(&cl.conn);
+    cl.hist[m.seq % HIST].seq = m.seq;
+    cl.hist[m.seq % HIST].in = *in;
+    cl.hist[m.seq % HIST].dt = dt;
+    if (cl.predValid) SimPredictMove(s->world, &cl.pred, in, dt);
+}
+
+/* Start from where the host says we are, then redo every input it hasn't used yet. */
+static void Repredict(Sim *s, unsigned ack)
+{
+    int me = cl.player;
+    if (me < 0 || me >= MAX_PLAYERS) return;
+    const Entity *auth = &s->players[me].e;
+    Vector2 shown = Vector2Add(cl.pred.pos, cl.smooth);
+    bool hadPrediction = cl.predValid && cl.pred.alive;
+
+    cl.pred = *auth;
+    cl.predValid = true;
+    unsigned first = ack + 1;
+    if ((int)(cl.nextSeq - first) > HIST) first = cl.nextSeq - HIST;
+    for (unsigned q = first; (int)(cl.nextSeq - q) > 0; q++)
+        if (cl.hist[q % HIST].seq == q) SimPredictMove(s->world, &cl.pred, &cl.hist[q % HIST].in, cl.hist[q % HIST].dt);
+
+    cl.smooth = Vector2Subtract(shown, cl.pred.pos);
+    if (!hadPrediction || !auth->alive || Vector2Length(cl.smooth) > SNAP_FIX_DIST) cl.smooth = (Vector2){ 0 };
+}
+
+static void ApplySnapshot(Sim *s, const unsigned char *data, int len)
+{
+    Reader r = { data, len, 0, false };
+    SnapHeader h;
+    Get(&r, &h, sizeof h);
+    if (r.bad) return;
+
+    /* where things are drawn right now becomes the start of the slide */
+    for (int i = 0; i < MAX_PLAYERS; i++) cl.fromP[i] = s->players[i].e.pos;
+    for (int i = 0; i < MAX_ENEMIES; i++) cl.fromE[i] = s->enemies[i].pos;
+    for (int i = 0; i < MAX_SHOTS; i++)   cl.fromS[i] = s->shots[i].pos;
+
+    cl.view = h.view;
+    s->time = h.time;
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        bool wasHere = s->players[i].active && s->players[i].e.alive;
+        s->players[i] = h.players[i];
+        cl.toP[i] = s->players[i].e.pos;
+        if (!wasHere || Vector2Distance(cl.fromP[i], cl.toP[i]) > 200) cl.fromP[i] = cl.toP[i];   /* just arrived: no slide */
+    }
+    s->lab = h.lab;
+    s->building = h.building;
+    s->quarks = h.quarks;
+    memcpy(s->made, h.made, sizeof s->made);
+    s->zapped = h.zapped;
+    s->beaconsLit = h.beaconsLit;
+    s->spawn = h.spawn;
+    for (int i = 0; i < s->world->shrineCount; i++) s->world->shrines[i].found = (h.shrinesFound >> i) & 1;
+
+    Entity oldE[MAX_ENEMIES];
+    memcpy(oldE, s->enemies, sizeof oldE);
+    for (int i = 0; i < MAX_ENEMIES; i++) s->enemies[i].alive = false;
+    unsigned char n = 0, idx;
+    Get(&r, &n, 1);
+    for (int k = 0; k < n && !r.bad; k++) {
+        Get(&r, &idx, 1);
+        Entity e;
+        Get(&r, &e, sizeof e);
+        if (r.bad || idx >= MAX_ENEMIES) { r.bad = true; break; }
+        s->enemies[idx] = e;
+        cl.toE[idx] = e.pos;
+        bool same = oldE[idx].alive && oldE[idx].type == e.type && Vector2Distance(cl.fromE[idx], e.pos) < 200;
+        if (!same) cl.fromE[idx] = e.pos;
+    }
+
+    Shot oldS[MAX_SHOTS];
+    memcpy(oldS, s->shots, sizeof oldS);
+    for (int i = 0; i < MAX_SHOTS; i++) s->shots[i].alive = false;
+    Get(&r, &n, 1);
+    for (int k = 0; k < n && !r.bad; k++) {
+        Get(&r, &idx, 1);
+        Shot sh;
+        Get(&r, &sh, sizeof sh);
+        if (r.bad || idx >= MAX_SHOTS) { r.bad = true; break; }
+        s->shots[idx] = sh;
+        cl.toS[idx] = sh.pos;
+        if (!oldS[idx].alive || Vector2Distance(cl.fromS[idx], sh.pos) > 60) cl.fromS[idx] = sh.pos;
+    }
+
+    Repredict(s, h.ack[cl.player >= 0 && cl.player < MAX_PLAYERS ? cl.player : 0]);
+
+    Get(&r, &n, 1);
+    for (int k = 0; k < n && !r.bad; k++) {
+        SimEvent ev;
+        Get(&r, &ev, sizeof ev);
+        if (!r.bad && s->eventCount < MAX_EVENTS) s->events[s->eventCount++] = ev;
+    }
+    cl.blend = 0;
+    NetClientInterpolate(s, 0);
+}
+
+void NetClientInterpolate(Sim *s, float dt)
+{
+    if (!cl.welcomed) return;
+    cl.blend = fminf(cl.blend + dt / SNAP_INTERVAL, 1.0f);
+    for (int i = 0; i < MAX_PLAYERS; i++) if (s->players[i].active) s->players[i].e.pos = Vector2Lerp(cl.fromP[i], cl.toP[i], cl.blend);
+    int me = cl.player;
+    if (cl.predValid && me >= 0 && me < MAX_PLAYERS && s->players[me].e.alive) {
+        cl.smooth = Vector2Scale(cl.smooth, expf(-12.0f * dt));   /* fade a correction out over ~0.2s */
+        Entity *p = &s->players[me].e;
+        p->pos = Vector2Add(cl.pred.pos, cl.smooth);
+        p->facing = cl.pred.facing;
+        p->moving = cl.pred.moving;
+    }
+    for (int i = 0; i < MAX_ENEMIES; i++) if (s->enemies[i].alive)   s->enemies[i].pos   = Vector2Lerp(cl.fromE[i], cl.toE[i], cl.blend);
+    for (int i = 0; i < MAX_SHOTS; i++)   if (s->shots[i].alive)     s->shots[i].pos     = Vector2Lerp(cl.fromS[i], cl.toS[i], cl.blend);
+}
+
+NetClientResult NetClientPoll(Sim *s, char *err, int errLen)
+{
+    if (!cl.on) return NETC_NOTHING;
+    Conn *c = &cl.conn;
+
+    if (cl.connecting) {
+        struct pollfd p = { .fd = c->fd, .events = POLLOUT };
+        if (poll(&p, 1, 0) <= 0) {
+            if (Now() - cl.connectStarted > 6.0) {
+                snprintf(err, (size_t)errLen, "Nobody answered. Is the host's game open and hosting?");
+                NetClientStop();
+                return NETC_FAILED;
+            }
+            return NETC_NOTHING;
+        }
+        int e = 0;
+        socklen_t el = sizeof e;
+        getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &e, &el);
+        if (e != 0) {
+            snprintf(err, (size_t)errLen, e == ECONNREFUSED ? "That computer isn't hosting a game right now."
+                                                            : "Couldn't reach the host (%s).", strerror(e));
+            NetClientStop();
+            return NETC_FAILED;
+        }
+        cl.connecting = false;
+        Hello h = { NET_MAGIC, NET_VERSION, cl.character };
+        ConnQueue(c, MSG_HELLO, &h, sizeof h);
+    }
+
+    bool alive = ConnRead(c) && ConnFlush(c);
+    const unsigned char *data;
+    int len, type;
+    while ((type = ConnNext(c, &data, &len)) > 0) {
+        if (type == MSG_REJECT) {
+            snprintf(err, (size_t)errLen, "%.*s", len, (const char *)data);
+            NetClientStop();
+            return NETC_FAILED;
+        }
+        if (type == MSG_WELCOME && !cl.welcomed && len == (int)sizeof(Welcome)) {
+            Welcome w;
+            memcpy(&w, data, sizeof w);
+            ConnConsume(c);
+            cl.welcomed = true;
+            cl.seed = w.seed;
+            cl.player = w.player;
+            return NETC_WELCOME;   /* the caller builds the world before any snapshot is applied */
+        }
+        if (type == MSG_SNAPSHOT && cl.welcomed) {
+            ApplySnapshot(s, data, len);
+            ConnConsume(c);
+            return NETC_SNAPSHOT;
+        }
+        ConnConsume(c);   /* unknown: skip */
+    }
+    if (type < 0 || !alive) {
+        bool wasIn = cl.welcomed;
+        snprintf(err, (size_t)errLen, wasIn ? "The host left the game." : "The host closed the connection.");
+        NetClientStop();
+        return wasIn ? NETC_LOST : NETC_FAILED;
+    }
+    return NETC_NOTHING;
+}
