@@ -177,7 +177,7 @@ reason. Each game is counted once, by `game_id`, using its furthest save. The we
 `web/index.html`: only the `/api/verify` call needs a server.
 
 **How close we are to Earth.** All verified molecules go into one shared planet with five layers, each
-fed by one molecule:
+fed by one molecule or by built blocks:
 
 | Layer | Molecule | Target | On the planet |
 |---|---|---|---|
@@ -188,7 +188,7 @@ fed by one molecule:
 | warmth | methane (CH4) | 20 | the ice caps melt |
 | homes | built blocks | 40 | little houses appear on the land |
 
-Earth % is the average of the six layers, each counted up to its target. When all five are full, the planet
+Earth % is the average of the six layers, each counted up to its target. When all six are full, the planet
 comes alive and birds appear. These are game-scale numbers, not real ones, so they can grow with the
 community: change them in `EARTH` at the top of the script in `web/index.html`.
 
