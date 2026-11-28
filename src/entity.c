@@ -16,7 +16,8 @@ Entity PlayerCreate(Vector2 pos, int character)
                      .pos = pos, .facing = { 0, 1 }, .radius = 12, .speed = c->speed,
                      .hp = c->maxHp, .maxHp = c->maxHp, .damage = c->damage,
                      .range = c->reach * 6.0f, .attackRate = c->cooldown,
-                     .slime = SLIME_TANK, .slimeKind = SLIME_GREEN };   /* a full tank of green goo */
+                     .slime = SLIME_TANK, .slimeKind = SLIME_GREEN,   /* a full tank of green goo */
+                     .observes = 1 };                                 /* and one observation to start */
 }
 
 Entity EnemyCreate(ParticleType type, Vector2 pos, unsigned *rng)
@@ -202,6 +203,20 @@ static void DrawEnemy(const Entity *e, bool flash)
         }
         break;
     default: break;
+    }
+    bool frozen = e->frozen > 0;
+    if (frozen) {   /* observed: perfectly still, a pale "measured" glow, blinking as it wears off */
+        lift = 0;
+        bool show = e->frozen > 1.0f || fmodf(e->frozen, 0.25f) < 0.15f;
+        tint = show ? (Color){ 215, 225, 255, 255 } : WHITE;
+        float a = show ? 0.8f : 0.3f;
+        DrawCircleV(e->pos, e->radius + 9, ColorAlpha((Color){ 240, 170, 230, 255 }, 0.12f));
+        for (int k = 0; k < 8; k++) {   /* a dashed ring, like a measuring frame */
+            float a0 = k * (2 * PI / 8) + (float)GetTime() * 0.6f;
+            Vector2 p0 = { e->pos.x + cosf(a0) * (e->radius + 8), e->pos.y + sinf(a0) * (e->radius + 8) };
+            Vector2 p1 = { e->pos.x + cosf(a0 + 0.45f) * (e->radius + 8), e->pos.y + sinf(a0 + 0.45f) * (e->radius + 8) };
+            DrawLineEx(p0, p1, 2, ColorAlpha((Color){ 240, 170, 230, 255 }, a));
+        }
     }
     if (e->hurtTimer > 0) tint = flash ? (Color){ 160, 255, 120, 255 } : (Color){ 200, 255, 170, 255 };   /* slimed! */
     DrawSprite(ParticleTexture(e->type), e->pos, e->radius, d->anchorX, e->facing.x < -0.1f, lift, tint);

@@ -7,7 +7,7 @@
 #define VOICES  4          /* overlapping copies so rapid fire never cuts itself off */
 
 static Sound shot[SLIME_COUNT][VOICES];
-static Sound refill, empty;
+static Sound refill, empty, observe, eye;
 static Sound fanfare;
 static int   nextVoice;
 static bool  loaded;
@@ -101,6 +101,55 @@ static Wave MakeEmpty(void)
     return MakeWave(frames, data);
 }
 
+/* Observing: a wobbly, shimmering cloud of tones (the wave function) sweeps in,
+   then snaps into one clear chord (collapsed: everything picks a place). */
+static Wave MakeObserve(void)
+{
+    const float dur = 1.0f, snap = 0.32f;
+    static const float CHORD[] = { 392.0f, 587.33f, 783.99f };   /* G, D, G */
+    int frames = (int)(dur * RATE);
+    short *data = MemAlloc(frames * sizeof(short));
+    float ph[6] = { 0 };
+    for (int i = 0; i < frames; i++) {
+        float t = (float)i / RATE, s = 0;
+        if (t < snap) {   /* many detuned voices wandering about */
+            float k = t / snap;
+            for (int v = 0; v < 6; v++) {
+                float f = 300.0f + 90.0f * v + 60.0f * sinf(2 * PI * (5.0f + v * 1.7f) * t);
+                ph[v] += 2 * PI * f * (1.0f + 0.6f * k) / RATE;
+                s += sinf(ph[v]) * 0.16f;
+            }
+            s *= fminf(1.0f, t / 0.05f) * (0.4f + 0.6f * k);
+        } else {          /* collapse: one clean, ringing chord */
+            float lt = t - snap;
+            for (int v = 0; v < 3; v++) s += sinf(2 * PI * CHORD[v] * lt) * 0.22f;
+            s += sinf(2 * PI * 1567.98f * lt) * 0.08f * expf(-lt * 12.0f);   /* a glassy "ping" on top */
+            s *= expf(-lt * 3.2f);
+        }
+        data[i] = (short)(fmaxf(-1, fminf(1, s)) * 32000);
+    }
+    return MakeWave(frames, data);
+}
+
+/* An observer eye picked up: a quick rising sparkle of three notes. */
+static Wave MakeEye(void)
+{
+    static const float NOTES[] = { 880.0f, 1174.66f, 1760.0f };
+    const float step = 0.07f, dur = 0.5f;
+    int frames = (int)(dur * RATE);
+    short *data = MemAlloc(frames * sizeof(short));
+    for (int i = 0; i < frames; i++) {
+        float t = (float)i / RATE, s = 0;
+        for (int n = 0; n < 3; n++) {
+            float lt = t - n * step;
+            if (lt < 0) continue;
+            s += (sinf(2 * PI * NOTES[n] * lt) + 0.3f * sinf(4 * PI * NOTES[n] * lt)) * expf(-lt * 9.0f) * fminf(1.0f, lt / 0.004f);
+        }
+        data[i] = (short)(fmaxf(-1, fminf(1, 0.25f * s)) * 32000);
+    }
+    return MakeWave(frames, data);
+}
+
 /* A bright little "ta-da": C-E-G-C rising, then a shimmering held chord. */
 static Wave MakeFanfare(void)
 {
@@ -147,6 +196,12 @@ void SfxLoad(void)
     w = MakeEmpty();
     empty = LoadSoundFromWave(w);
     UnloadWave(w);
+    w = MakeObserve();
+    observe = LoadSoundFromWave(w);
+    UnloadWave(w);
+    w = MakeEye();
+    eye = LoadSoundFromWave(w);
+    UnloadWave(w);
     w = MakeFanfare();
     fanfare = LoadSoundFromWave(w);
     UnloadWave(w);
@@ -162,6 +217,8 @@ void SfxUnload(void)
     }
     UnloadSound(refill);
     UnloadSound(empty);
+    UnloadSound(observe);
+    UnloadSound(eye);
     UnloadSound(fanfare);
     loaded = false;
 }
@@ -189,4 +246,14 @@ void SfxRefill(void)
 void SfxEmpty(void)
 {
     if (loaded) { SetSoundVolume(empty, 0.8f); PlaySound(empty); }
+}
+
+void SfxObserve(void)
+{
+    if (loaded) { SetSoundVolume(observe, 0.85f); PlaySound(observe); }
+}
+
+void SfxEye(void)
+{
+    if (loaded) { SetSoundVolume(eye, 0.8f); PlaySound(eye); }
 }

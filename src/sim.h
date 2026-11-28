@@ -22,12 +22,17 @@
 #define SLIME_SPEED   430.0f
 #define SLIME_RADIUS  6.0f
 #define SLIME_PULL    560.0f   /* how fast the tongue pulls back */
+#define OBSERVE_RADIUS 320.0f  /* observing measures every particle this close */
+#define OBSERVE_FREEZE 5.0f    /* ...and they hold still this long */
+#define OBSERVE_MAX    3       /* observations a player can carry */
+#define EYE_REGROW     90.0f   /* seconds before a picked observer eye is back */
 
 typedef struct {
     Vector2 move;       /* desired direction, length 0..1 */
     Vector2 aim;        /* aim direction; zero = shoot where you face */
     bool shoot;         /* held down */
     bool respawn;       /* pressed after being bumped out */
+    bool observe;       /* pressed: observe, freezing the particles around you */
 } PlayerInput;
 
 /* What the sim really uses: inputs rounded to whole steps, so a replay stores them
@@ -35,9 +40,9 @@ typedef struct {
 typedef struct {
     signed char mx, my;     /* move, -127..127 */
     unsigned short aim;     /* aim angle in 1/4096 turns (0.09 degrees), 0..4095 */
-    unsigned char flags;    /* IN_AIM, IN_SHOOT, IN_RESPAWN */
+    unsigned char flags;    /* IN_AIM, IN_SHOOT, IN_RESPAWN, IN_OBSERVE */
 } PackedInput;
-enum { IN_AIM = 1, IN_SHOOT = 2, IN_RESPAWN = 4 };
+enum { IN_AIM = 1, IN_SHOOT = 2, IN_RESPAWN = 4, IN_OBSERVE = 8 };
 
 PackedInput InputPack(const PlayerInput *in);
 PlayerInput InputUnpack(PackedInput p);
@@ -78,6 +83,9 @@ typedef enum {
     EV_REFILL,          /* filled up at a pool: a = slime kind, b = 1 if the colour changed,
                            c = globs added; pos = pool */
     EV_EMPTY,           /* tried to sling with an empty slime fetcher; pos = player */
+    EV_OBSERVE,         /* a player observed: a = particles frozen, b = observations left; pos = player */
+    EV_NO_OBSERVE,      /* tried to observe with none left; pos = player */
+    EV_EYE,             /* picked up an observer eye: a = observations now; pos = the eye */
     EV_ZAP,             /* a fetched particle reached its owner: a = particle; b = part added
                            to the lab (-1 none); c = quark count; pos = the owner */
     EV_ATOM,            /* a = element just built; pos = zapper */

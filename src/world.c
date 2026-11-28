@@ -52,6 +52,36 @@ static void PlacePools(World *w, unsigned seed)
     }
 }
 
+/* ---------- observer eyes ---------- */
+
+static bool EyeFits(const World *w, int tx, int ty)
+{
+    for (int y = ty - 1; y <= ty + 1; y++)
+        for (int x = tx - 1; x <= tx + 1; x++)
+            if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H || w->tiles[y][x] != T_REGOLITH) return false;
+    for (int i = 0; i < w->shrineCount + w->poolCount; i++) {   /* not on top of a beacon or pool */
+        Vector2 p = i < w->shrineCount ? w->shrines[i].pos : w->pools[i - w->shrineCount].pos;
+        int px = (int)(p.x / TILE), py = (int)(p.y / TILE);
+        if ((px - tx) * (px - tx) + (py - ty) * (py - ty) < 16) return false;
+    }
+    for (int i = 0; i < w->eyeCount; i++) {   /* spread out, so finding one is a little quest */
+        int ex = (int)(w->eyes[i].pos.x / TILE), ey = (int)(w->eyes[i].pos.y / TILE);
+        if ((ex - tx) * (ex - tx) + (ey - ty) * (ey - ty) < 22 * 22) return false;
+    }
+    return true;
+}
+
+static void PlaceEyes(World *w, unsigned seed)
+{
+    w->eyeCount = 0;
+    unsigned rng = seed ^ 0x6a09e667u;
+    for (int tries = 0; tries < 40000 && w->eyeCount < MAX_EYES; tries++) {
+        int tx = DRandInt(&rng, MAP_W), ty = DRandInt(&rng, MAP_H);
+        if (!EyeFits(w, tx, ty)) continue;
+        w->eyes[w->eyeCount++] = (ObserverEye){ { tx * TILE + TILE / 2.0f, ty * TILE + TILE / 2.0f }, 0 };
+    }
+}
+
 /* ---------- noise ---------- */
 
 static unsigned Hash2(int x, int y, unsigned seed)
@@ -228,6 +258,7 @@ void WorldGenerate(World *w, unsigned seed)
     }
 
     PlacePools(w, seed);
+    PlaceEyes(w, seed);
 
     for (int i = 0; i < MAP_W * MAP_H; i++) w->mapPixels[i] = (Color){ 5, 9, 11, 255 };
     w->mapDirty = true;
@@ -384,6 +415,13 @@ void WorldDrawMap(World *w, const Vector2 *players, const Color *colors, int n, 
         Vector2 at = { dest.x + p->pos.x * sx, dest.y + p->pos.y * sy };
         DrawCircleV(at, 2.5f, SLIMES[p->kind].dark);
         DrawCircleV(at, 1.8f, SLIMES[p->kind].color);
+    }
+    for (int i = 0; i < w->eyeCount; i++) {   /* observer eyes you have seen, while they're there */
+        const ObserverEye *e = &w->eyes[i];
+        if (e->regrow > 0 || !w->seen[(int)(e->pos.y / TILE)][(int)(e->pos.x / TILE)]) continue;
+        Vector2 at = { dest.x + e->pos.x * sx, dest.y + e->pos.y * sy };
+        DrawCircleV(at, 3.2f, (Color){ 40, 20, 40, 255 });
+        DrawCircleV(at, 2.4f, (Color){ 240, 170, 230, 255 });
     }
     for (int i = 0; i < w->shrineCount; i++) {
         const Shrine *s = &w->shrines[i];

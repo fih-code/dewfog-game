@@ -20,6 +20,7 @@
    One or two players share this computer's keyboard and screen. */
 
 static const Color SLIME = { 150, 240, 110, 255 };
+static const Color OBSERVE_COL = { 240, 170, 230, 255 };   /* observing and observer eyes */
 static const Color MINT  = { 159, 232, 219, 255 };
 static const Color MIST  = { 223, 240, 236, 255 };
 
@@ -62,20 +63,22 @@ typedef struct {
     int up[2], down[2], left[2], right[2];
     int shoot[4];
     int back[2];          /* come back after being bumped out (pressed) */
-    bool mouse;           /* hold the left mouse button to aim */
+    int observe[2];       /* observe: freeze the particles around you (pressed) */
+    bool mouse;           /* hold the left mouse button to aim, right-click to observe */
     const char *backName; /* shown in the "come back" message */
 } Keys;
 
 /* Solo: both key sets work for the one player. */
 static const Keys KEYS_SOLO = {
     { KEY_W, KEY_UP }, { KEY_S, KEY_DOWN }, { KEY_A, KEY_LEFT }, { KEY_D, KEY_RIGHT },
-    { KEY_SPACE, KEY_J, -1, -1 }, { KEY_R, -1 }, true, "R",
+    { KEY_SPACE, KEY_J, -1, -1 }, { KEY_R, -1 }, { KEY_E, KEY_K }, true, "R",
 };
 static const Keys KEYS_DUO[LOCAL_MAX] = {
     { { KEY_W, -1 }, { KEY_S, -1 }, { KEY_A, -1 }, { KEY_D, -1 },
-      { KEY_SPACE, -1, -1, -1 }, { KEY_SPACE, KEY_R }, true, "Space" },
+      { KEY_SPACE, -1, -1, -1 }, { KEY_SPACE, KEY_R }, { KEY_E, -1 }, true, "Space" },
     { { KEY_UP, -1 }, { KEY_DOWN, -1 }, { KEY_LEFT, -1 }, { KEY_RIGHT, -1 },
-      { KEY_ENTER, KEY_RIGHT_CONTROL, KEY_KP_0, KEY_KP_ENTER }, { KEY_ENTER, KEY_KP_ENTER }, false, "Enter" },
+      { KEY_ENTER, KEY_RIGHT_CONTROL, KEY_KP_0, KEY_KP_ENTER }, { KEY_ENTER, KEY_KP_ENTER },
+      { KEY_RIGHT_SHIFT, KEY_KP_1 }, false, "Enter" },
 };
 
 /* Everything that is only about this computer's screen, not the shared game. */
@@ -101,6 +104,7 @@ typedef struct {
     bool seenSlime[SLIME_COUNT];  /* explained each slime colour yet */
     bool seenStrong[SLIME_COUNT]; /* ...and what it is extra good at */
     bool seenRepel;               /* explained same charges pushing apart */
+    bool seenObserve, seenEye;    /* explained observing and observer eyes */
     bool finale;        /* showing the all-five celebration */
     bool finaleShown;   /* only celebrate once */
     float fireworkTimer;
@@ -167,6 +171,7 @@ typedef struct {
     bool on;      /* plugged in */
     int navX;     /* -1 / +1 on the frame the stick or d-pad is pushed left / right */
     bool a, b, start;
+    bool observe; /* Y or left bumper pressed */
 } PadState;
 
 static PadState pads[MAX_PADS];
@@ -189,6 +194,8 @@ static void PadsUpdate(void)
         p->a     = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
         p->b     = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT);
         p->start = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_MIDDLE_RIGHT);
+        p->observe = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_UP) ||
+                     IsGamepadButtonPressed(i, GAMEPAD_BUTTON_LEFT_TRIGGER_1);
     }
 }
 
@@ -236,6 +243,7 @@ static void PadInput(const Game *g, int k, PlayerInput *in)
         if (Vector2Length(aim) > 0.4f) { in->aim = Vector2Normalize(aim); in->shoot = true; }
 
         if (pads[i].a || pads[i].start) in->respawn = true;
+        if (pads[i].observe) in->observe = true;
     }
 }
 
@@ -276,6 +284,7 @@ static PlayerInput ReadInput(const Game *g, int k, int sw, int sh)
         in.shoot = true;
     }
     in.respawn = AnyPressed(ks->back, 2);
+    in.observe = AnyPressed(ks->observe, 2) || (ks->mouse && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT));
     PadInput(g, k, &in);
 
     /* Two players share one screen: don't let them walk further apart than fits. */
@@ -454,6 +463,37 @@ static void HandleEvents(Game *g)
                 g->seenSlime[ev->a] = true;
                 ShowMessage(g, SLIMES[ev->a].blurb);
                 g->messageTimer = 6.0f;
+            }
+            break;
+        case EV_OBSERVE:   /* the wave functions collapse */
+            SfxObserve();
+            FxWave(ev->pos, OBSERVE_COL, OBSERVE_RADIUS);
+            FxBurst(ev->pos, OBSERVE_COL, 30, 260);
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y - 34 }, OBSERVE_COL,
+                    ev->a ? TextFormat("Observed! %d frozen", ev->a) : "Observed!");
+            if (IsLocal(g, ev->player) && !g->seenObserve) {
+                g->seenObserve = true;
+                ShowMessage(g, "You looked! Observing makes the wave function collapse: each particle must pick one place and stay put.");
+                g->messageTimer = 6.0f;
+            }
+            break;
+        case EV_NO_OBSERVE:
+            if (!IsLocal(g, ev->player)) break;
+            SfxEmpty();
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y - 30 }, MIST, "No observations left!");
+            ShowMessage(g, "Find a glowing observer eye on the map to observe again.");
+            g->messageTimer = 3.5f;
+            break;
+        case EV_EYE:
+            SfxEye();
+            FxBurst(ev->pos, OBSERVE_COL, 24, 180);
+            FxBurst(ev->pos, WHITE, 10, 140);
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y - 20 }, OBSERVE_COL, "+1 observation");
+            if (IsLocal(g, ev->player) && !g->seenEye) {
+                g->seenEye = true;
+                ShowMessage(g, HasPad(g, 0) ? "An observer eye! Press Y when particles chase you, to freeze them all."
+                                            : "An observer eye! Press E when particles chase you, to freeze them all.");
+                g->messageTimer = 5.0f;
             }
             break;
         case EV_EMPTY:
@@ -707,6 +747,45 @@ static void DrawShots(void)
     }
 }
 
+/* One eye: white, a coloured iris and a pupil. `open` 0..1 (0 = shut, a line). */
+static void DrawEyeIcon(Vector2 c, float size, float open, Color iris, float look)
+{
+    float h = size * 0.55f * open;
+    if (open < 0.08f) { DrawLineEx((Vector2){ c.x - size, c.y }, (Vector2){ c.x + size, c.y }, 2, ColorAlpha(iris, 0.6f)); return; }
+    DrawEllipse((int)c.x, (int)c.y, size + 1.5f, h + 1.5f, (Color){ 40, 20, 40, 255 });
+    DrawEllipse((int)c.x, (int)c.y, size, h, (Color){ 250, 246, 250, 255 });
+    float ir = fminf(size * 0.45f, h);
+    Vector2 ic = { c.x + look * size * 0.25f, c.y };
+    DrawCircleV(ic, ir, iris);
+    DrawCircleV(ic, ir * 0.5f, (Color){ 20, 10, 25, 255 });
+    DrawCircleV((Vector2){ ic.x - ir * 0.35f, ic.y - ir * 0.35f }, ir * 0.25f, WHITE);
+}
+
+/* Observer eyes: floating, blinking, looking around. A picked one is shut until it grows back. */
+static void DrawEyes(Camera2D cam, int sw, int sh)
+{
+    float t = (float)GetTime();
+    Vector2 tl = GetScreenToWorld2D((Vector2){ 0, 0 }, cam), br = GetScreenToWorld2D((Vector2){ (float)sw, (float)sh }, cam);
+    for (int i = 0; i < world.eyeCount; i++) {
+        const ObserverEye *e = &world.eyes[i];
+        if (e->pos.x < tl.x - 40 || e->pos.x > br.x + 40 || e->pos.y < tl.y - 60 || e->pos.y > br.y + 40) continue;
+        bool there = e->regrow <= 0;
+        DrawEllipse((int)e->pos.x, (int)e->pos.y + 10, 14, 5, (Color){ 0, 0, 0, 70 });
+        if (!there) { DrawEyeIcon((Vector2){ e->pos.x, e->pos.y - 8 }, 12, 0, OBSERVE_COL, 0); continue; }
+        float bob = sinf(t * 2.2f + i) * 4.0f;
+        Vector2 c = { e->pos.x, e->pos.y - 16 + bob };
+        float pulse = 0.5f + 0.5f * sinf(t * 3.0f + i);
+        DrawCircleV(c, 26, ColorAlpha(OBSERVE_COL, 0.10f + 0.08f * pulse));
+        DrawCircleV(c, 18, ColorAlpha(OBSERVE_COL, 0.12f + 0.08f * pulse));
+        float blink = fmodf(t + i * 0.7f, 4.0f) > 3.85f ? 0.1f : 1.0f;   /* blinks now and then */
+        DrawEyeIcon(c, 13, blink, (Color){ 200, 90, 190, 255 }, sinf(t * 0.9f + i * 2.0f));
+        for (int k = 0; k < 3; k++) {   /* sparkles circling it */
+            float a = t * 1.5f + k * 2.1f + i;
+            DrawCircleV((Vector2){ c.x + cosf(a) * 22, c.y + sinf(a) * 12 }, 1.6f, ColorAlpha(WHITE, 0.8f));
+        }
+    }
+}
+
 /* Slime pools: bubbling puddles. Walk in to fill your slime fetcher. */
 static void DrawPools(Camera2D cam, int sw, int sh)
 {
@@ -795,6 +874,11 @@ static void DrawHearts(const Game *g, int k, int y)
     DrawCharge((Vector2){ tank.x + tw / 2.0f, tank.y + 8 }, p->slimeKind, 4.0f, WHITE);
     const char *label = p->slime > 0 ? sd->name : "Empty! Find a pool";
     DrawText(label, tx + tw + 8, y + 1, 16, ColorAlpha(p->slime > 0 ? sd->color : (Color){ 255, 120, 120, 255 }, 0.9f));
+
+    /* observations: an open eye for each one you carry */
+    int ex = tx + tw + 8 + MeasureText(label, 16) + 22;
+    for (int i = 0; i < OBSERVE_MAX; i++)
+        DrawEyeIcon((Vector2){ (float)ex + i * 26, (float)y + 9 }, 10, i < p->observes ? 1.0f : 0.0f, (Color){ 200, 90, 190, 255 }, 0);
 }
 
 static void DrawHud(Game *g, int sw, int sh)
@@ -847,10 +931,11 @@ static void DrawHud(Game *g, int sw, int sh)
         DrawText(g->message, (sw - w) / 2, sh / 3, fs, MIST);
     }
     const char *help = g->players == 1
-        ? (HasPad(g, 0) ? "Stick move   Hold A or right stick: slime   M map   N music   F11 fullscreen"
-                        : "WASD move   Hold Space/Click: slime   M map   N music   F11 fullscreen")
+        ? (HasPad(g, 0) ? "Stick move   Hold A or right stick: slime   Y: observe   M map   N music   F11 fullscreen"
+                        : "WASD move   Hold Space/Click: slime   E/Right-click: observe   M map   N music   F11 fullscreen")
         : TextFormat("P1: %s      P2: %s      M map   N music   F11 fullscreen",
-                     HasPad(g, 0) ? "Gamepad 1" : "WASD + Space", HasPad(g, 1) ? "Gamepad 2" : "Arrows + Enter");
+                     HasPad(g, 0) ? "Gamepad 1 (Y observe)" : "WASD + Space, E observe",
+                     HasPad(g, 1) ? "Gamepad 2 (Y observe)" : "Arrows + Enter, R-Shift observe");
     DrawText(help, 16, sh - 28, 18, ColorAlpha(MINT, 0.6f));
 }
 
@@ -1625,6 +1710,7 @@ int main(void)
         BeginMode2D(g.cam);
             WorldDraw(&world, g.cam, sw, sh);
             DrawPools(g.cam, sw, sh);
+            DrawEyes(g.cam, sw, sh);
             DrawLinks();
             for (int i = 0; i < MAX_ENEMIES; i++) EntityDraw(&sim.enemies[i]);
             for (int i = 0; i < MAX_PLAYERS; i++) if (sim.players[i].active) EntityDraw(&sim.players[i].e);

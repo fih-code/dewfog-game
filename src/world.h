@@ -24,6 +24,15 @@ typedef struct {
     int kind;      /* SlimeKind */
 } SlimePool;
 
+#define MAX_EYES 24
+
+/* An observer eye: pick it up for one observation. It grows back after a while,
+   so everyone gets a turn. `regrow` is sim state, like a beacon's `found`. */
+typedef struct {
+    Vector2 pos;    /* world pixels */
+    float regrow;   /* seconds until it's back; 0 = there to pick up */
+} ObserverEye;
+
 typedef struct {
     unsigned char tiles[MAP_H][MAP_W];
     unsigned char seen[MAP_H][MAP_W];
@@ -32,6 +41,8 @@ typedef struct {
     int shrineCount;
     SlimePool pools[MAX_POOLS];
     int poolCount;
+    ObserverEye eyes[MAX_EYES];
+    int eyeCount;
     unsigned seed;
 
     /* minimap */

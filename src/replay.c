@@ -19,12 +19,13 @@
  *                             bit 3     the move changed: mx, my follow
  *                             bit 4     the aim turned a little: 1 signed byte follows
  *                             bit 5     the aim is new: u16 follows
+ *                             bit 6     observe was pressed
  * Anything that didn't change keeps its last value, so a quiet step is one byte and a
  * mouse-aiming step about four. */
 
 enum { OP_ADD = 0x01, OP_REMOVE = 0x02, OP_START = 0x03, OP_STEP = 0x80,
        STEP_DT_SMALL = 0x40, STEP_DT_FULL = 0x20, STEP_SPARE = 0x10 };
-enum { CH_FLAGS = 0x07, CH_MOVE = 0x08, CH_AIM_SMALL = 0x10, CH_AIM_FULL = 0x20 };
+enum { CH_FLAGS = 0x07, CH_MOVE = 0x08, CH_AIM_SMALL = 0x10, CH_AIM_FULL = 0x20, CH_OBSERVE = 0x40 };
 
 static const unsigned char MAGIC[8] = { 'D', 'E', 'W', 'F', 'O', 'G', 0x1a, 0x01 };
 #define FORMAT 1u
@@ -99,6 +100,7 @@ void ReplayRecStep(Replay *r, const Sim *s, const PackedInput in[MAX_PLAYERS], u
         if (!(op & (1 << i))) continue;
         const PackedInput *p = &in[i], *was = &r->last[i];
         int ch = p->flags & CH_FLAGS;
+        if (p->flags & IN_OBSERVE) ch |= CH_OBSERVE;
         if (p->mx != was->mx || p->my != was->my) ch |= CH_MOVE;
         int turn = AimTurn(was->aim, p->aim);
         if (turn != 0) ch |= (turn >= -128 && turn <= 127) ? CH_AIM_SMALL : CH_AIM_FULL;
@@ -288,9 +290,9 @@ bool ReplayVerifyMemory(const unsigned char *data, int len, ReplayInfo *out)
                 if (!(op & (1u << i))) continue;
                 if (!s->players[i].active) return Fail(out, "The recording is broken (input).");
                 unsigned ch = R8(&rd);
-                if ((ch & 0xc0) || ((ch & CH_AIM_SMALL) && (ch & CH_AIM_FULL)))
+                if ((ch & 0x80) || ((ch & CH_AIM_SMALL) && (ch & CH_AIM_FULL)))
                     return Fail(out, "The recording is broken (input).");
-                cur[i].flags = (unsigned char)(ch & CH_FLAGS);
+                cur[i].flags = (unsigned char)((ch & CH_FLAGS) | ((ch & CH_OBSERVE) ? IN_OBSERVE : 0));
                 if (ch & CH_MOVE) { cur[i].mx = (signed char)R8(&rd); cur[i].my = (signed char)R8(&rd); }
                 if (ch & CH_AIM_SMALL) cur[i].aim = (unsigned short)((cur[i].aim + (signed char)R8(&rd)) & 4095);
                 if (ch & CH_AIM_FULL) {

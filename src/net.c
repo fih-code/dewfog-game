@@ -50,6 +50,7 @@ typedef struct {
     int player;              /* sim index, -1 before hello */
     PlayerInput input;
     bool respawn;            /* latched until the sim uses it */
+    bool observe;            /* likewise */
     InputMsg queue[INPUT_QUEUE];   /* inputs waiting to be used, one per sim step */
     int queued;
     unsigned appliedSeq;     /* newest input the sim has used, told back in snapshots */
@@ -141,6 +142,7 @@ typedef struct {
     int quarks, made[MOLECULE_COUNT], zapped, beaconsLit;
     Vector2 spawn;
     unsigned shrinesFound;   /* bit per beacon */
+    unsigned eyesGone;       /* bit per observer eye that is growing back */
     unsigned ack[MAX_PLAYERS];   /* per player: last input number already applied */
 } SnapHeader;
 
@@ -245,6 +247,7 @@ static void HostHandle(Sim *s, Conn *c, int type, const unsigned char *data, int
         memcpy(&m, data, sizeof m);
         if (Vector2Length(m.in.move) > 1) m.in.move = Vector2Normalize(m.in.move);
         if (m.in.respawn) c->respawn = true;
+        if (m.in.observe) c->observe = true;
         if (c->queued == INPUT_QUEUE) {   /* host running slower than the client: drop the oldest */
             memmove(c->queue, c->queue + 1, sizeof c->queue[0] * (INPUT_QUEUE - 1));
             c->queued--;
@@ -296,6 +299,8 @@ void NetHostInputs(PlayerInput inputs[MAX_PLAYERS])
         inputs[c->player] = c->input;
         inputs[c->player].respawn = c->respawn;
         c->respawn = false;
+        inputs[c->player].observe = c->observe;
+        c->observe = false;
     }
 }
 
@@ -321,6 +326,7 @@ void NetHostSend(const Sim *s, const NetView *view, float dt)
     memcpy(h.players, s->players, sizeof h.players);
     memcpy(h.made, s->made, sizeof h.made);
     for (int i = 0; i < s->world->shrineCount; i++) if (s->world->shrines[i].found) h.shrinesFound |= 1u << i;
+    for (int i = 0; i < s->world->eyeCount; i++) if (s->world->eyes[i].regrow > 0) h.eyesGone |= 1u << i;
     for (int i = 0; i < MAX_PLAYERS; i++)
         if (host.conns[i].used && host.conns[i].welcomed) h.ack[host.conns[i].player] = host.conns[i].appliedSeq;
     Put(&w, &h, sizeof h);
@@ -518,6 +524,7 @@ static void ApplySnapshot(Sim *s, const unsigned char *data, int len)
     s->beaconsLit = h.beaconsLit;
     s->spawn = h.spawn;
     for (int i = 0; i < s->world->shrineCount; i++) s->world->shrines[i].found = (h.shrinesFound >> i) & 1;
+    for (int i = 0; i < s->world->eyeCount; i++) s->world->eyes[i].regrow = (h.eyesGone >> i) & 1 ? 1.0f : 0.0f;
 
     Entity oldE[MAX_ENEMIES];
     memcpy(oldE, s->enemies, sizeof oldE);

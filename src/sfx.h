@@ -10,6 +10,8 @@ void SfxUnload(void);
 void SfxSlimeShot(int kind);   /* each SlimeKind has its own sound */
 void SfxRefill(void);          /* filling up at a slime pool */
 void SfxEmpty(void);           /* the slime fetcher is empty */
+void SfxObserve(void);         /* observing: the wave functions collapse */
+void SfxEye(void);             /* picked up an observer eye */
 void SfxFanfare(void);         /* finale: all molecules built */
 
 #endif

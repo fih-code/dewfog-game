@@ -147,6 +147,32 @@ static Entity *Partner(Sim *s, const Entity *e)
     return o->alive && o->partner == (int)(e - s->enemies) ? o : NULL;
 }
 
+static void Measure(Sim *s, Entity *e, int who);
+
+/* Observing: every particle near player `who` gets measured. Its wave function
+   collapses: a particle in superposition settles on one spot, an entangled spin is
+   decided, and all of them hold still for a while. */
+static void Observe(Sim *s, int who)
+{
+    Entity *p = &s->players[who].e;
+    p->observes--;
+    int frozen = 0;
+    for (int k = 0; k < MAX_ENEMIES; k++) {
+        Entity *e = &s->enemies[k];
+        if (!e->alive) continue;
+        bool near = Vector2Distance(e->pos, p->pos) <= OBSERVE_RADIUS;
+        for (int g = 0; g < GHOSTS && e->fuzzy && !near; g++)
+            near = Vector2Distance(EnemyGhostPos(e, g), p->pos) <= OBSERVE_RADIUS;
+        if (!near) continue;
+        if (e->fuzzy) EnemySettle(e, s->world, &s->rng);
+        if (e->partner >= 0) Measure(s, e, who);
+        e->frozen = OBSERVE_FREEZE;
+        e->knock = (Vector2){ 0 };
+        frozen++;
+    }
+    Emit(s, EV_OBSERVE, who, p->pos, frozen, p->observes, 0);
+}
+
 /* Measuring one half decides both: a coin flip here, the opposite there. */
 static void Measure(Sim *s, Entity *e, int who)
 {
@@ -325,15 +351,21 @@ static void UpdatePlayer(Sim *s, int i, const PlayerInput *in, float dt)
 
     if (!p->alive) {
         if (in->respawn) {
-            int maxHp = p->maxHp;
+            int maxHp = p->maxHp, observes = p->observes;
             *p = PlayerCreate(RespawnPoint(s, i), sp->character);
             p->maxHp = p->hp = maxHp;
+            p->observes = observes;   /* observations are only found, never handed out */
             p->hurtTimer = 2.0f;   /* brief grace period */
         }
         return;
     }
 
     Vector2 mv = PlayerSteer(p, in);
+
+    if (in->observe) {
+        if (p->observes > 0) Observe(s, i);
+        else Emit(s, EV_NO_OBSERVE, i, p->pos, 0, 0, 0);
+    }
 
     if (in->shoot && p->cooldown <= 0 && p->slime <= 0) {   /* empty: time to find a slime pool */
         p->cooldown = 0.7f;
@@ -353,6 +385,15 @@ static void UpdatePlayer(Sim *s, int i, const PlayerInput *in, float dt)
     }
 
     PlayerWalk(p, s->world, mv, dt);
+
+    /* observer eyes: one observation each, while there's room to carry it */
+    for (int k = 0; k < s->world->eyeCount && p->observes < OBSERVE_MAX; k++) {
+        ObserverEye *eye = &s->world->eyes[k];
+        if (eye->regrow > 0 || Vector2Distance(eye->pos, p->pos) > 26) continue;
+        eye->regrow = EYE_REGROW;
+        p->observes++;
+        Emit(s, EV_EYE, i, eye->pos, p->observes, 0, 0);
+    }
 
     /* slime pools: fill up with that colour */
     for (int k = 0; k < s->world->poolCount; k++) {
@@ -506,6 +547,12 @@ static void UpdateParticles(Sim *s, float dt)
             e->alive = false;
             continue;
         }
+        if (e->frozen > 0) {   /* observed: it holds still and can't bump anyone */
+            e->frozen -= dt;
+            e->knock = (Vector2){ 0 };
+            if (e->hurtTimer > 0) e->hurtTimer -= dt;
+            continue;
+        }
         EnemyUpdate(e, target, s->world, s->time, dt, &s->rng);
 
         if (e->fuzzy) {   /* bumping into a ghost measures it too, without getting hurt */
@@ -552,6 +599,7 @@ PackedInput InputPack(const PlayerInput *in)
     }
     if (in->shoot)   p.flags |= IN_SHOOT;
     if (in->respawn) p.flags |= IN_RESPAWN;
+    if (in->observe) p.flags |= IN_OBSERVE;
     return p;
 }
 
@@ -564,6 +612,7 @@ PlayerInput InputUnpack(PackedInput p)
     }
     in.shoot = p.flags & IN_SHOOT;
     in.respawn = p.flags & IN_RESPAWN;
+    in.observe = p.flags & IN_OBSERVE;
     return in;
 }
 
@@ -594,6 +643,8 @@ void SimStepPacked(Sim *s, const PackedInput packed[MAX_PLAYERS], unsigned short
     for (int i = 0; i < MAX_PLAYERS; i++) inputs[i] = InputUnpack(packed[i]);
     for (int i = 0; i < MAX_PLAYERS; i++)
         if (s->players[i].active) UpdatePlayer(s, i, &inputs[i], dt);
+    for (int k = 0; k < s->world->eyeCount; k++)   /* picked eyes grow back */
+        if (s->world->eyes[k].regrow > 0) s->world->eyes[k].regrow -= dt;
     SpawnParticles(s, dt);
     UpdateShots(s, dt);
     if (s->building) UpdateParticles(s, dt);

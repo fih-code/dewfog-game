@@ -240,6 +240,18 @@ slimes teach that **opposite charges attract and the same charges push apart**:
 
 There is always a green pool next to the start. Colours are in `src/slime.c`, and pools are placed in `src/world.c`.
 
+### Observing
+
+Too many particles chasing you? **Observe** (E, right-click, or Y on a gamepad). Looking makes the wave
+function collapse: every particle within about 10 tiles has to become definite. A particle in superposition
+settles on one spot, an entangled spin is decided, and all of them **freeze for 5 seconds**. Frozen particles
+can't move or bump you, but you can still slime them.
+
+You start with one observation and can carry up to three, shown as eyes next to your slime tank.
+To get more, find a glowing **observer eye** on the map (24 per world; the ones you've seen show on the
+minimap as pink dots). A picked eye closes and opens again after 90 seconds, so friends get a turn too.
+The numbers are in `src/sim.h` (`OBSERVE_RADIUS`, `OBSERVE_FREEZE`, `OBSERVE_MAX`, `EYE_REGROW`).
+
 Particle stats are in `src/particles.c`. Atoms and molecules are in `src/chemistry.c`, so it's easy to add more.
 
 ## Controls
@@ -252,6 +264,7 @@ One player:
 | WASD / arrows | Move |
 | Hold Space / J | Shoot slime the way you face |
 | Hold left mouse | Shoot slime at the mouse pointer |
+| E / K / right-click | Observe: freeze the particles around you |
 | R | Try again after too many bumps |
 
 Two players on one keyboard:
@@ -261,6 +274,7 @@ Two players on one keyboard:
 | Pick a character | A/D, then Space | Left/Right, then Enter |
 | Move | WASD | Arrows |
 | Shoot slime | Hold Space (or hold left mouse to aim) | Hold Enter (or Right Ctrl / Numpad 0) |
+| Observe | E (or right-click) | Right Shift (or Numpad 1) |
 | Come back after a bonk | Space or R | Enter |
 
 The camera zooms out to keep you both on screen, and you can't wander further apart than fits.
@@ -275,6 +289,7 @@ Gamepads (any controller raylib recognises, such as Xbox, PlayStation or Switch 
 | Back / un-pick (character screen) | B |
 | Shoot slime the way you face | Hold A, right bumper or right trigger |
 | Aim and shoot | Push the right stick |
+| Observe | Y (top face button) or left bumper |
 | Come back after a bonk | A or Start |
 
 Playing alone, any gamepad works. With two players, gamepad 1 is Player 1 and gamepad 2 is Player 2,
