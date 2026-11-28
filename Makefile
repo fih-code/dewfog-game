@@ -15,13 +15,13 @@ game: $(OBJ)
 	$(CC) $(OBJ) -o $@ $(LDLIBS)
 
 # Dedicated server: no window or sound, for a computer nobody plays on (see README).
-SERVER_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o,$(OBJ)) build/server.o
+SERVER_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o,$(OBJ)) build/server.o
 dewfog-server: $(SERVER_OBJ)
 	$(CC) $(SERVER_OBJ) -o $@ $(LDLIBS)
 server: dewfog-server
 
 # Replay checker, for dewfog.com: dewfog-verify FILE...
-VERIFY_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/net.o,$(OBJ)) build/verify.o
+VERIFY_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o build/net.o,$(OBJ)) build/verify.o
 # A copy of every checker ever built is kept in checkers/, named by its rules, so
 # exports made before a rules change can still be checked (web/serve.py picks the right one).
 dewfog-verify: $(VERIFY_OBJ)

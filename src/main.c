@@ -9,6 +9,7 @@
 #include "sfx.h"
 #include "net.h"
 #include "replay.h"
+#include "space.h"
 #include <stdio.h>
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -1002,7 +1003,6 @@ static void UpdateDrawMoleculeSelect(Game *g, int sw, int sh)
     Vector2 mouse = GetMousePosition();
 
     BeginDrawing();
-    ClearBackground((Color){ 9, 16, 19, 255 });
     DrawStarfield(sw, sh);
     const char *title = watching ? (NetClientView().dedicated ? TextFormat("Up next: %s!", MOLECULES[g->moleculeChoice].name)
                                                               : "The host is choosing what to build...")
@@ -1132,16 +1132,12 @@ static void DrawWin(int sw, int sh, bool pad, bool client)
     DrawText(h, (sw - MeasureText(h, 20)) / 2, (int)box.y + 340, 20, ColorAlpha(MINT, 0.6f + 0.4f * sinf((float)GetTime() * 4)));
 }
 
+/* Menus: the same deep-space backdrop as in play, drifting slowly past. */
 static void DrawStarfield(int sw, int sh)
 {
     float t = (float)GetTime();
-    for (int i = 0; i < 220; i++) {
-        unsigned h = (unsigned)i * 2654435761u;
-        float x = (float)(h % 4096) / 4096.0f * sw, y = (float)((h >> 12) % 4096) / 4096.0f * sh;
-        float a = 0.3f + 0.6f * (0.5f + 0.5f * sinf(t * (0.8f + (h >> 24) % 3) + i));
-        Color c = (i % 17 == 0) ? (Color){ 214, 120, 196, 255 } : (i % 3 == 0) ? MINT : MIST;
-        DrawCircleV((Vector2){ x, y }, (i % 13 == 0) ? 1.8f : 1.0f, ColorAlpha(c, a));
-    }
+    Vector2 drift = { MAP_W * TILE / 2.0f + t * 60.0f, MAP_H * TILE / 2.0f + t * 18.0f };
+    SpaceDraw(drift, 1.0f, sw, sh);
 }
 
 /* ---------- 1 or 2 players ---------- */
@@ -1165,7 +1161,6 @@ static void UpdateDrawMode(Game *g, int sw, int sh)
     float t = (float)GetTime();
 
     BeginDrawing();
-    ClearBackground((Color){ 9, 16, 19, 255 });
     DrawStarfield(sw, sh);
     const char *title = "How many players?";
     DrawText(title, (sw - MeasureText(title, 40)) / 2, y0 - 80, 40, MIST);
@@ -1269,7 +1264,6 @@ static void UpdateDrawOnline(Game *g, int sw, int sh)
     Vector2 mouse = GetMousePosition();
 
     BeginDrawing();
-    ClearBackground((Color){ 9, 16, 19, 255 });
     DrawStarfield(sw, sh);
     const char *title = "Play online";
     DrawText(title, (sw - MeasureText(title, 40)) / 2, y0 - 80, 40, MIST);
@@ -1363,7 +1357,6 @@ static void UpdateDrawWaiting(Game *g, int sw, int sh, const char *title, const 
 {
     float t = (float)GetTime();
     BeginDrawing();
-    ClearBackground((Color){ 9, 16, 19, 255 });
     DrawStarfield(sw, sh);
     DrawText(title, (sw - MeasureText(title, 36)) / 2, sh / 2 - 60, 36, MIST);
     if (sub) DrawText(sub, (sw - MeasureText(sub, 22)) / 2, sh / 2, 22, ColorAlpha(MINT, 0.85f));
@@ -1427,7 +1420,6 @@ static void UpdateDrawSelect(Game *g, int sw, int sh)
     Vector2 mouse = GetMousePosition();
 
     BeginDrawing();
-    ClearBackground((Color){ 9, 16, 19, 255 });
     DrawStarfield(sw, sh);
     const char *title = duo ? "Choose your adventurers" : "Choose your adventurer";
     DrawText(title, (sw - MeasureText(title, 40)) / 2, y0 - 80, 40, MIST);
@@ -1495,6 +1487,8 @@ static void NewWorld(unsigned seed)
     WorldUnloadGraphics(&world);
     WorldGenerate(&world, seed);
     WorldInitGraphics(&world);
+    SpaceUnload();
+    SpaceLoad(seed);   /* each world has its own sky, the same for everyone in it */
     srand(seed ^ 0x9e3779b9u);
     SimInit(&sim, &world);
     StartRecording(seed);
@@ -1601,6 +1595,7 @@ int main(void)
     srand(seed);
     WorldGenerate(&world, seed);
     WorldInitGraphics(&world);
+    SpaceLoad(seed);
     CharactersLoad();
     ParticlesLoad();
     srand(seed ^ 0x9e3779b9u);
@@ -1706,7 +1701,7 @@ int main(void)
         g.cam.zoom = Lerp(g.cam.zoom, zoom, 1.0f - powf(0.02f, dt));
 
         BeginDrawing();
-        ClearBackground((Color){ 9, 16, 19, 255 });
+        SpaceDraw(g.cam.target, g.cam.zoom, sw, sh);
         BeginMode2D(g.cam);
             WorldDraw(&world, g.cam, sw, sh);
             DrawPools(g.cam, sw, sh);
@@ -1735,6 +1730,7 @@ int main(void)
     ParticlesUnload();
     CharactersUnload();
     WorldUnloadGraphics(&world);
+    SpaceUnload();
     CloseWindow();
     return 0;
 }

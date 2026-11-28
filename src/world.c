@@ -317,6 +317,44 @@ static Color Shade(Color c, int delta)
                     (unsigned char)(b < 0 ? 0 : b > 255 ? 255 : b), c.a };
 }
 
+static bool OpenAt(const World *w, int x, int y)
+{
+    Tile t = WorldTileAt(w, x, y);
+    return t == T_VOID || t == T_NEBULA;
+}
+
+/* In open space next to the asteroid: the rock's side face hangs below its edge, so the
+   asteroid has thickness and floats; a soft shadow hugs the other edges. */
+static void DrawEdges(const World *w, int x, int y, float px, float py)
+{
+    const Color rock = { 30, 40, 46, 255 }, deep = { 12, 16, 22, 0 };
+    if (!OpenAt(w, x, y - 1)) {   /* ground above: the cliff face */
+        unsigned h = Hash2(x, y, w->seed ^ 0xc1u);
+        int depth = 18 + (int)(h % 10);
+        DrawRectangleGradientV((int)px, (int)py, TILE, depth, rock, deep);
+        DrawRectangle((int)px, (int)py + 5, TILE, 1, ColorAlpha(BLACK, 0.35f));          /* rock layers */
+        DrawRectangle((int)px, (int)py + 11, TILE, 1, ColorAlpha(BLACK, 0.25f));
+        if (h % 3 == 0) DrawTriangle((Vector2){ px + 6 + h % 14, py + depth - 2 },          /* a hanging rock */
+                                     (Vector2){ px + 14 + h % 14, py + depth - 2 },
+                                     (Vector2){ px + 10 + h % 14, py + depth + 8 }, ColorAlpha(rock, 0.7f));
+    }
+    const Color shadow = { 0, 0, 0, 90 }, none = { 0, 0, 0, 0 };
+    if (!OpenAt(w, x - 1, y)) DrawRectangleGradientH((int)px, (int)py, 10, TILE, shadow, none);
+    if (!OpenAt(w, x + 1, y)) DrawRectangleGradientH((int)px + TILE - 10, (int)py, 10, TILE, none, shadow);
+    if (!OpenAt(w, x, y + 1)) DrawRectangleGradientV((int)px, (int)py + TILE - 10, TILE, 10, none, shadow);
+}
+
+/* On ground at the asteroid's edge: a thin lit rim, catching starlight from above. */
+static void DrawRims(const World *w, int x, int y, float px, float py, Color c)
+{
+    if (OpenAt(w, x, y - 1)) {
+        DrawRectangle((int)px, (int)py, TILE, 2, ColorAlpha(DEW_MINT, 0.35f));
+        DrawRectangle((int)px, (int)py + 2, TILE, 2, Shade(c, 12));
+    }
+    if (OpenAt(w, x - 1, y)) DrawRectangle((int)px, (int)py, 2, TILE, ColorAlpha(DEW_MINT, 0.18f));
+    if (OpenAt(w, x + 1, y)) DrawRectangle((int)px + TILE - 2, (int)py, 2, TILE, ColorAlpha(BLACK, 0.3f));
+}
+
 void WorldDraw(const World *w, Camera2D cam, int sw, int sh)
 {
     Vector2 tl = GetScreenToWorld2D((Vector2){ 0, 0 }, cam);
@@ -334,24 +372,33 @@ void WorldDraw(const World *w, Camera2D cam, int sw, int sh)
 
             if (tile == T_NEBULA)   /* slow drifting shimmer */
                 c = Shade(c, (int)(7.0f * sinf(t * 0.8f + x * 0.35f + y * 0.5f)));
-            if (tile == T_VOID) c = TILE_COLORS[T_VOID];
-            DrawRectangle((int)px, (int)py, TILE, TILE, c);
+            /* open space is see-through: the deep-space backdrop (space.c) shows behind it,
+               and the gas at the asteroid's rim is a thin glowing veil */
+            if (tile != T_VOID && tile != T_NEBULA) {
+                /* ground: shading flows smoothly from corner to corner, so there is no tile grid */
+                Color base = TILE_COLORS[tile];
+                Color k[4];
+                for (int i = 0; i < 4; i++) {
+                    int cx = x + (i & 1), cy = y + (i >> 1);
+                    float n = Fbm(cx * 0.11f, cy * 0.11f, w->seed ^ 0x3c6ef372u, 3);
+                    k[i] = Shade(base, (int)((n - 0.5f) * 34.0f));
+                }
+                /* raylib's corner order here is: top-left, bottom-left, bottom-right, top-right */
+                DrawRectangleGradientEx((Rectangle){ px, py, TILE, TILE }, k[0], k[2], k[3], k[1]);
+            }
+
+            bool open = tile == T_VOID || tile == T_NEBULA;
+            if (open) DrawEdges(w, x, y, px, py);
+            else DrawRims(w, x, y, px, py, c);
 
             float ox = (float)((h >> 8) % 24) + 4, oy = (float)((h >> 16) % 24) + 4;
             switch (tile) {
-            case T_VOID:
-                if (h % 4 == 0) {   /* star */
-                    float tw = 0.45f + 0.55f * sinf(t * (1.0f + (h >> 4) % 3) + (h % 97));
-                    Color sc = (h % 23 == 0) ? DEW_MAGENTA : (h % 3 == 0) ? DEW_MINT : DEW_MIST;
-                    float r = (h % 19 == 0) ? 1.8f : 1.0f;
-                    DrawCircleV((Vector2){ px + ox, py + oy }, r, ColorAlpha(sc, tw));
-                    if (r > 1.5f) DrawCircleV((Vector2){ px + ox, py + oy }, 5, ColorAlpha(sc, 0.12f * tw));
-                }
-                break;
-            case T_NEBULA: {   /* glowing gas wisps */
-                float a = 0.10f + 0.07f * sinf(t * 0.6f + (h % 31));
-                Color gc = (h % 9 == 0) ? DEW_MAGENTA : DEW_MINT;
-                DrawCircleV((Vector2){ px + ox, py + oy }, 10 + (h >> 24) % 8, ColorAlpha(gc, a));
+            case T_NEBULA: {   /* the gas around the asteroid: soft glowing fog that fades out */
+                float a = 0.16f + 0.08f * sinf(t * 0.6f + (h % 31));
+                Color gc = (h % 9 == 0) ? DEW_MAGENTA : (Color){ 60, 140, 140, 255 };
+                float r = 26.0f + (h >> 24) % 14;
+                DrawCircleGradient((int)(px + 16 + (ox - 16) * 0.5f), (int)(py + 16 + (oy - 16) * 0.5f), r,
+                                   ColorAlpha(gc, a), ColorAlpha(gc, 0));
             } break;
             case T_REGOLITH:
                 if (h % 6 == 0) {   /* little crater */

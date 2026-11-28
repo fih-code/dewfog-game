@@ -324,7 +324,8 @@ Everyone:
 - `src/slime.c`: slime colours and which particles each one is good at (part of the rules)
 - `src/entity.c`: player and particles, movement, AI, drawing
 - `src/chemistry.c`: atoms, molecules, building progress, the building panel
-- `src/fx.c`: sparkles and floating "+1" bubbles
+- `src/fx.c`: sparkles, floating "+1" bubbles and the observing wave
+- `src/space.c`: the deep-space backdrop: nebula clouds, three layers of stars, a ringed planet and shooting stars, each moving at its own depth (drawing only, not part of the rules)
 - `src/sfx.c`: sound effects, synthesised in code (a sound for each slime colour, refill and empty sounds, the finale fanfare)
 
 ## License
