@@ -176,6 +176,21 @@ built, the particles that went into them, games per day, a table of games, and r
 reason. Each game is counted once, by `game_id`, using its furthest save. The website can reuse
 `web/index.html`: only the `/api/verify` call needs a server.
 
+**How close we are to Earth.** All verified molecules go into one shared planet with five layers, each
+fed by one molecule:
+
+| Layer | Molecule | Target | On the planet |
+|---|---|---|---|
+| oceans | water (H2O) | 50 | the seas rise |
+| air | oxygen (O2) | 30 | a glowing sky and clouds |
+| plants | carbon dioxide (CO2) | 30 | green spreads over the land |
+| soil | ammonia (NH3) | 20 | bare rock turns to brown soil |
+| warmth | methane (CH4) | 20 | the ice caps melt |
+
+Earth % is the average of the layers, each counted up to its target. When all five are full, the planet
+comes alive and birds appear. These are game-scale numbers, not real ones, so they can grow with the
+community: change them in `EARTH` at the top of the script in `web/index.html`.
+
 ## Particles
 
 | Particle | Colour | Lives on | What zapping it gives |
