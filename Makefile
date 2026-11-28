@@ -38,7 +38,7 @@ stats: dewfog-verify
 # replay is only ever checked by a build with exactly the same rules.
 RULES_SRC := $(addprefix src/,sim.c sim.h entity.c entity.h world.c world.h chemistry.c chemistry.h \
                characters.c characters.h particles.c particles.h dmath.c dmath.h replay.c replay.h \
-               slime.c slime.h)
+               slime.c slime.h build.c build.h)
 $(GEN)/rules.h: $(RULES_SRC)
 	mkdir -p $(GEN)
 	printf '#define DEWFOG_RULES 0x%su\n' $$(cat $(RULES_SRC) | sha256sum | cut -c1-8) > $@

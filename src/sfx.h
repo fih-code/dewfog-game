@@ -12,6 +12,8 @@ void SfxRefill(void);          /* filling up at a slime pool */
 void SfxEmpty(void);           /* the slime fetcher is empty */
 void SfxObserve(void);         /* observing: the wave functions collapse */
 void SfxEye(void);             /* picked up an observer eye */
+void SfxBuild(int kind);       /* placed a block (BlockKind: ice, stone, hedge) */
+void SfxUnbuild(void);         /* picked a block back up */
 void SfxFanfare(void);         /* finale: all molecules built */
 
 #endif

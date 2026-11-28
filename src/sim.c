@@ -127,7 +127,7 @@ static bool SpawnPair(Sim *s, Vector2 p)
     for (int tries = 0; tries < 8; tries++) {
         float ang = DRandInt(&s->rng, 628) / 100.0f;
         Vector2 q = Vector2Add(p, (Vector2){ DCos(ang) * PAIR_APART, DSin(ang) * PAIR_APART });
-        if (WorldSolidAt(s->world, q.x, q.y)) continue;
+        if (WorldSolidAt(s->world, q.x, q.y) || WorldBlockAt(s->world, q.x, q.y)) continue;
         int a = SpawnOne(s, P_ELECTRON, p);
         if (a < 0) return false;
         int b = SpawnOne(s, P_ELECTRON, q);
@@ -202,7 +202,7 @@ static void SpawnParticles(Sim *s, float dt)
     float dist = 520.0f + DRandInt(&s->rng, 300);
     Vector2 p = Vector2Add(around, (Vector2){ DCos(ang) * dist, DSin(ang) * dist });
     Tile t = WorldTileAt(s->world, (int)(p.x / TILE), (int)(p.y / TILE));
-    if (TileSolid(t)) return;
+    if (TileSolid(t) || WorldBlockAt(s->world, p.x, p.y)) return;   /* never inside a block */
 
     ParticleType type = PickParticle(s, t);
     if (DRandInt(&s->rng, 2) == 0) {   /* half the time, spawn something the molecule still needs */
@@ -217,7 +217,7 @@ static void SpawnParticles(Sim *s, float dt)
     } else if (type == P_QUARK) {   /* quarks are confined: always a trio */
         for (int k = 0; k < 3; k++) {
             Vector2 q = Vector2Add(p, (Vector2){ DCos(k * 2.09f) * 22, DSin(k * 2.09f) * 22 });
-            if (!WorldSolidAt(s->world, q.x, q.y)) SpawnOne(s, P_QUARK, q);
+            if (!WorldSolidAt(s->world, q.x, q.y) && !WorldBlockAt(s->world, q.x, q.y)) SpawnOne(s, P_QUARK, q);
         }
     } else {
         SpawnOne(s, type, p);
@@ -344,6 +344,59 @@ void SimPredictMove(const World *w, Entity *p, const PlayerInput *raw, float raw
     PlayerWalk(p, w, PlayerSteer(p, &in), dt);
 }
 
+/* ---------- building ---------- */
+
+/* Is there room for a block on tile (tx, ty)? Not in rock or gas, not on a beacon,
+   pool or eye (they must stay reachable), and not on top of a particle. */
+static bool BlockFits(const Sim *s, int tx, int ty)
+{
+    if (TileSolid(WorldTileAt(s->world, tx, ty))) return false;
+    Rectangle r = { tx * (float)TILE, ty * (float)TILE, TILE, TILE };
+    Vector2 c = { r.x + TILE / 2.0f, r.y + TILE / 2.0f };
+    const World *w = s->world;
+    for (int k = 0; k < w->shrineCount; k++) if (Vector2Distance(w->shrines[k].pos, c) < 40) return false;
+    for (int k = 0; k < w->poolCount; k++)   if (Vector2Distance(w->pools[k].pos, c) < 44) return false;
+    for (int k = 0; k < w->eyeCount; k++)    if (Vector2Distance(w->eyes[k].pos, c) < 40) return false;
+    for (int k = 0; k < MAX_ENEMIES; k++) {
+        const Entity *e = &s->enemies[k];
+        if (e->alive && CheckCollisionCircleRec(e->pos, e->radius, r)) return false;
+    }
+    return true;
+}
+
+/* F: place the chosen block on the tile in front of you, or pick up the block there.
+   Blocks come from a shared pile; when it's empty, molecules in stock make a new batch. */
+static void Build(Sim *s, int i)
+{
+    Entity *p = &s->players[i].e;
+    Vector2 front = Vector2Add(p->pos, Vector2Scale(p->facing, 30));
+    int tx = (int)floorf(front.x / TILE), ty = (int)floorf(front.y / TILE);
+    Vector2 c = { tx * TILE + TILE / 2.0f, ty * TILE + TILE / 2.0f };
+
+    int had = WorldRemoveBlock(s->world, tx, ty);
+    if (had >= 0) {   /* picking up: it goes back on the pile */
+        s->ready[had]++;
+        Emit(s, EV_UNBUILD, i, c, had, 0, 0);
+        return;
+    }
+    int kind = p->buildKind;
+    if (!BlockFits(s, tx, ty)) { Emit(s, EV_CANT_BUILD, i, c, BUILD_BLOCKED, kind, 0); return; }
+    if (s->world->blockCount >= MAX_BLOCKS) { Emit(s, EV_CANT_BUILD, i, c, BUILD_FULL, kind, 0); return; }
+
+    bool batch = false;
+    if (s->ready[kind] == 0) {   /* make a new batch from molecules in stock */
+        const BlockDef *b = &BLOCKS[kind];
+        for (int m = 0; m < MOLECULE_COUNT; m++)
+            if (s->made[m] - s->used[m] < b->recipe[m]) { Emit(s, EV_CANT_BUILD, i, c, BUILD_NO_MOLECULES, kind, 0); return; }
+        for (int m = 0; m < MOLECULE_COUNT; m++) s->used[m] += b->recipe[m];
+        s->ready[kind] += b->yield;
+        batch = true;
+    }
+    WorldAddBlock(s->world, tx, ty, kind);
+    s->ready[kind]--;
+    Emit(s, EV_BUILD, i, c, kind, batch, 0);
+}
+
 static void UpdatePlayer(Sim *s, int i, const PlayerInput *in, float dt)
 {
     SimPlayer *sp = &s->players[i];
@@ -351,10 +404,11 @@ static void UpdatePlayer(Sim *s, int i, const PlayerInput *in, float dt)
 
     if (!p->alive) {
         if (in->respawn) {
-            int maxHp = p->maxHp, observes = p->observes;
+            int maxHp = p->maxHp, observes = p->observes, buildKind = p->buildKind;
             *p = PlayerCreate(RespawnPoint(s, i), sp->character);
             p->maxHp = p->hp = maxHp;
             p->observes = observes;   /* observations are only found, never handed out */
+            p->buildKind = buildKind;
             p->hurtTimer = 2.0f;   /* brief grace period */
         }
         return;
@@ -366,6 +420,11 @@ static void UpdatePlayer(Sim *s, int i, const PlayerInput *in, float dt)
         if (p->observes > 0) Observe(s, i);
         else Emit(s, EV_NO_OBSERVE, i, p->pos, 0, 0, 0);
     }
+    if (in->cycle) {
+        p->buildKind = (p->buildKind + 1) % BLOCK_KINDS;
+        Emit(s, EV_CYCLE, i, p->pos, p->buildKind, 0, 0);
+    }
+    if (in->build) Build(s, i);
 
     if (in->shoot && p->cooldown <= 0 && p->slime <= 0) {   /* empty: time to find a slime pool */
         p->cooldown = 0.7f;
@@ -600,6 +659,8 @@ PackedInput InputPack(const PlayerInput *in)
     if (in->shoot)   p.flags |= IN_SHOOT;
     if (in->respawn) p.flags |= IN_RESPAWN;
     if (in->observe) p.flags |= IN_OBSERVE;
+    if (in->build)   p.flags |= IN_BUILD;
+    if (in->cycle)   p.flags |= IN_CYCLE;
     return p;
 }
 
@@ -613,6 +674,8 @@ PlayerInput InputUnpack(PackedInput p)
     in.shoot = p.flags & IN_SHOOT;
     in.respawn = p.flags & IN_RESPAWN;
     in.observe = p.flags & IN_OBSERVE;
+    in.build = p.flags & IN_BUILD;
+    in.cycle = p.flags & IN_CYCLE;
     return in;
 }
 

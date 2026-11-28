@@ -33,6 +33,8 @@ typedef struct {
     bool shoot;         /* held down */
     bool respawn;       /* pressed after being bumped out */
     bool observe;       /* pressed: observe, freezing the particles around you */
+    bool build;         /* pressed: place a block in front of you, or pick one up */
+    bool cycle;         /* pressed: choose the next kind of block */
 } PlayerInput;
 
 /* What the sim really uses: inputs rounded to whole steps, so a replay stores them
@@ -40,9 +42,9 @@ typedef struct {
 typedef struct {
     signed char mx, my;     /* move, -127..127 */
     unsigned short aim;     /* aim angle in 1/4096 turns (0.09 degrees), 0..4095 */
-    unsigned char flags;    /* IN_AIM, IN_SHOOT, IN_RESPAWN, IN_OBSERVE */
+    unsigned char flags;    /* IN_AIM, IN_SHOOT, IN_RESPAWN, IN_OBSERVE, IN_BUILD, IN_CYCLE */
 } PackedInput;
-enum { IN_AIM = 1, IN_SHOOT = 2, IN_RESPAWN = 4, IN_OBSERVE = 8 };
+enum { IN_AIM = 1, IN_SHOOT = 2, IN_RESPAWN = 4, IN_OBSERVE = 8, IN_BUILD = 16, IN_CYCLE = 32 };
 
 PackedInput InputPack(const PlayerInput *in);
 PlayerInput InputUnpack(PackedInput p);
@@ -86,6 +88,10 @@ typedef enum {
     EV_OBSERVE,         /* a player observed: a = particles frozen, b = observations left; pos = player */
     EV_NO_OBSERVE,      /* tried to observe with none left; pos = player */
     EV_EYE,             /* picked up an observer eye: a = observations now; pos = the eye */
+    EV_BUILD,           /* placed a block: a = kind, b = 1 if a new batch was made from molecules; pos = tile centre */
+    EV_UNBUILD,         /* picked a block back up: a = kind; pos = tile centre */
+    EV_CANT_BUILD,      /* a = why: BUILD_NO_MOLECULES, BUILD_BLOCKED or BUILD_FULL; b = kind; pos = tile centre */
+    EV_CYCLE,           /* chose a kind of block: a = kind */
     EV_ZAP,             /* a fetched particle reached its owner: a = particle; b = part added
                            to the lab (-1 none); c = quark count; pos = the owner */
     EV_ATOM,            /* a = element just built; pos = zapper */
@@ -96,6 +102,8 @@ typedef enum {
     EV_PAIR,            /* both halves of an entangled pair zapped: a = bonus part; pos = second one */
     EV_SETTLE,          /* a fuzzy particle was measured: a = particle, b = 1 if the blob guessed right; pos = where it settled */
 } SimEventType;
+
+enum { BUILD_NO_MOLECULES = 1, BUILD_BLOCKED, BUILD_FULL };
 
 typedef struct {
     SimEventType type;
@@ -116,6 +124,8 @@ typedef struct {
     bool building;      /* false before the first pick and while celebrating */
     int quarks;         /* zapped quarks; 3 make a free part */
     int made[MOLECULE_COUNT];
+    int used[MOLECULE_COUNT];      /* molecules turned into blocks (made - used = in stock) */
+    int ready[BLOCK_KINDS];        /* blocks made and waiting to be placed (shared by everyone) */
     int zapped;
     int beaconsLit;
     Vector2 spawn;      /* shared respawn point */

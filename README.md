@@ -186,8 +186,9 @@ fed by one molecule:
 | plants | carbon dioxide (CO2) | 30 | green spreads over the land |
 | soil | ammonia (NH3) | 20 | bare rock turns to brown soil |
 | warmth | methane (CH4) | 20 | the ice caps melt |
+| homes | built blocks | 40 | little houses appear on the land |
 
-Earth % is the average of the layers, each counted up to its target. When all five are full, the planet
+Earth % is the average of the six layers, each counted up to its target. When all five are full, the planet
 comes alive and birds appear. These are game-scale numbers, not real ones, so they can grow with the
 community: change them in `EARTH` at the top of the script in `web/index.html`.
 
@@ -240,6 +241,28 @@ slimes teach that **opposite charges attract and the same charges push apart**:
 
 There is always a green pool next to the start. Colours are in `src/slime.c`, and pools are placed in `src/world.c`.
 
+### Building
+
+Molecules you've made can be turned into blocks, and blocks can be placed one by one to build a shelter.
+Choose a kind of block with **Q** (B on a gamepad) and place it on the tile in front of you with **F** (X).
+Press F facing a block to pick it back up.
+
+| Block | Made from | One batch makes | The chemistry |
+|---|---|---|---|
+| Ice block | 1 water (H2O) | 4 | water freezes into ice |
+| Stone | 1 CO2 + 1 water | 6 | carbon dioxide in water slowly turns to rock, like limestone |
+| Hedge | 1 CO2 + 1 water + 1 ammonia (NH3) | 8 | plants grow from CO2 and water, and ammonia feeds them |
+
+Blocks and molecules are shared by the whole team. A new batch is made automatically when you place a block
+and none are ready. Using molecules never lowers how many you've *made*.
+
+**Particles can't get through a block**, but you and your slime can, so a closed ring of blocks is a shelter
+you can walk in and out of. Neutrinos pass through everything, as real ones do. Blocks can't go on top of a
+particle, a beacon, a slime pool or an observer eye.
+
+The blocks still standing when a game is saved go into its export, are checked by the replay like everything
+else, and count toward the **homes** layer of the Earth on the stats page. Recipes are in `src/build.c`.
+
 ### Observing
 
 Too many particles chasing you? **Observe** (E, right-click, or Y on a gamepad). Looking makes the wave
@@ -265,6 +288,8 @@ One player:
 | Hold Space / J | Shoot slime the way you face |
 | Hold left mouse | Shoot slime at the mouse pointer |
 | E / K / right-click | Observe: freeze the particles around you |
+| Q / Tab | Choose a kind of block |
+| F / L | Place a block in front of you (or pick one up) |
 | R | Try again after too many bumps |
 
 Two players on one keyboard:
@@ -275,6 +300,7 @@ Two players on one keyboard:
 | Move | WASD | Arrows |
 | Shoot slime | Hold Space (or hold left mouse to aim) | Hold Enter (or Right Ctrl / Numpad 0) |
 | Observe | E (or right-click) | Right Shift (or Numpad 1) |
+| Choose / place a block | Q / F | . / / (or Numpad 3 / Numpad 2) |
 | Come back after a bonk | Space or R | Enter |
 
 The camera zooms out to keep you both on screen, and you can't wander further apart than fits.
@@ -290,6 +316,7 @@ Gamepads (any controller raylib recognises, such as Xbox, PlayStation or Switch 
 | Shoot slime the way you face | Hold A, right bumper or right trigger |
 | Aim and shoot | Push the right stick |
 | Observe | Y (top face button) or left bumper |
+| Choose / place a block | B / X |
 | Come back after a bonk | A or Start |
 
 Playing alone, any gamepad works. With two players, gamepad 1 is Player 1 and gamepad 2 is Player 2,
@@ -322,6 +349,7 @@ Everyone:
 - `src/characters.c`: playable characters, their stats and sprite textures
 - `src/particles.c`: particle enemy types, stats and sprite textures
 - `src/slime.c`: slime colours and which particles each one is good at (part of the rules)
+- `src/build.c`: the blocks you can build and their recipes (part of the rules)
 - `src/entity.c`: player and particles, movement, AI, drawing
 - `src/chemistry.c`: atoms, molecules, building progress, the building panel
 - `src/fx.c`: sparkles, floating "+1" bubbles and the observing wave

@@ -7,7 +7,8 @@
 #define VOICES  4          /* overlapping copies so rapid fire never cuts itself off */
 
 static Sound shot[SLIME_COUNT][VOICES];
-static Sound refill, empty, observe, eye;
+static Sound refill, empty, observe, eye, pop;
+static Sound blocks[3];
 static Sound fanfare;
 static int   nextVoice;
 static bool  loaded;
@@ -150,6 +151,49 @@ static Wave MakeEye(void)
     return MakeWave(frames, data);
 }
 
+/* Placing blocks: ice clinks like glass, stone thuds, a hedge rustles. */
+static Wave MakeBlock(int kind)
+{
+    const float dur = kind == 2 ? 0.32f : 0.22f;
+    int frames = (int)(dur * RATE);
+    short *data = MemAlloc(frames * sizeof(short));
+    float lp = 0, ph = 0;
+    for (int i = 0; i < frames; i++) {
+        float t = (float)i / RATE, s = 0;
+        float n = Rnd() * 2 - 1;
+        if (kind == 0) {          /* ice: two glassy partials, quick and bright */
+            s = (sinf(2 * PI * 1850 * t) * 0.5f + sinf(2 * PI * 2770 * t) * 0.35f) * expf(-t * 22.0f);
+            s += n * 0.15f * expf(-t * 90.0f);
+        } else if (kind == 1) {   /* stone: a low thump with a gritty crunch */
+            ph += 2 * PI * (110.0f - 50.0f * t / dur) / RATE;
+            lp += 0.2f * (n - lp);
+            s = sinf(ph) * 0.9f * expf(-t * 18.0f) + lp * 1.4f * expf(-t * 35.0f);
+        } else {                  /* hedge: soft, airy rustling in little bursts */
+            lp += 0.45f * (n - lp);
+            float bursts = 0.5f + 0.5f * sinf(2 * PI * 38.0f * t);
+            s = (n - lp) * 0.8f * bursts * fminf(1.0f, t / 0.02f) * expf(-t * 9.0f);
+        }
+        data[i] = (short)(fmaxf(-1, fminf(1, 0.6f * s)) * 32000);
+    }
+    return MakeWave(frames, data);
+}
+
+/* Picking a block up: a little upward "pop". */
+static Wave MakePop(void)
+{
+    const float dur = 0.12f;
+    int frames = (int)(dur * RATE);
+    short *data = MemAlloc(frames * sizeof(short));
+    float ph = 0;
+    for (int i = 0; i < frames; i++) {
+        float t = (float)i / RATE;
+        ph += 2 * PI * (380.0f + 1400.0f * t / dur) / RATE;
+        float s = sinf(ph) * fminf(1.0f, t / 0.003f) * expf(-t * 30.0f);
+        data[i] = (short)(fmaxf(-1, fminf(1, 0.45f * s)) * 32000);
+    }
+    return MakeWave(frames, data);
+}
+
 /* A bright little "ta-da": C-E-G-C rising, then a shimmering held chord. */
 static Wave MakeFanfare(void)
 {
@@ -202,6 +246,14 @@ void SfxLoad(void)
     w = MakeEye();
     eye = LoadSoundFromWave(w);
     UnloadWave(w);
+    for (int k = 0; k < 3; k++) {
+        w = MakeBlock(k);
+        blocks[k] = LoadSoundFromWave(w);
+        UnloadWave(w);
+    }
+    w = MakePop();
+    pop = LoadSoundFromWave(w);
+    UnloadWave(w);
     w = MakeFanfare();
     fanfare = LoadSoundFromWave(w);
     UnloadWave(w);
@@ -219,6 +271,8 @@ void SfxUnload(void)
     UnloadSound(empty);
     UnloadSound(observe);
     UnloadSound(eye);
+    for (int k = 0; k < 3; k++) UnloadSound(blocks[k]);
+    UnloadSound(pop);
     UnloadSound(fanfare);
     loaded = false;
 }
@@ -256,4 +310,16 @@ void SfxObserve(void)
 void SfxEye(void)
 {
     if (loaded) { SetSoundVolume(eye, 0.8f); PlaySound(eye); }
+}
+
+void SfxBuild(int kind)
+{
+    if (!loaded || kind < 0 || kind > 2) return;
+    SetSoundPitch(blocks[kind], 0.92f + 0.16f * Rnd());
+    PlaySound(blocks[kind]);
+}
+
+void SfxUnbuild(void)
+{
+    if (loaded) PlaySound(pop);
 }

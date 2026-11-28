@@ -26,6 +26,7 @@ typedef struct {
     int slime;              /* player: globs left in the slime fetcher (0..SLIME_TANK) */
     int slimeKind;          /* player: SlimeKind in the fetcher */
     int observes;           /* player: observations left (refilled by observer eyes) */
+    int buildKind;          /* player: which BlockKind F places */
     float frozen;           /* particle: observed, so it holds still for this long */
     bool moving;            /* used for the walk bob */
 

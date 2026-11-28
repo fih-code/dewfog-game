@@ -50,7 +50,7 @@ typedef struct {
     int player;              /* sim index, -1 before hello */
     PlayerInput input;
     bool respawn;            /* latched until the sim uses it */
-    bool observe;            /* likewise */
+    bool observe, build, cycle;   /* likewise */
     InputMsg queue[INPUT_QUEUE];   /* inputs waiting to be used, one per sim step */
     int queued;
     unsigned appliedSeq;     /* newest input the sim has used, told back in snapshots */
@@ -139,7 +139,7 @@ typedef struct {
     SimPlayer players[MAX_PLAYERS];
     Lab lab;
     bool building;
-    int quarks, made[MOLECULE_COUNT], zapped, beaconsLit;
+    int quarks, made[MOLECULE_COUNT], used[MOLECULE_COUNT], ready[BLOCK_KINDS], zapped, beaconsLit;
     Vector2 spawn;
     unsigned shrinesFound;   /* bit per beacon */
     unsigned eyesGone;       /* bit per observer eye that is growing back */
@@ -248,6 +248,8 @@ static void HostHandle(Sim *s, Conn *c, int type, const unsigned char *data, int
         if (Vector2Length(m.in.move) > 1) m.in.move = Vector2Normalize(m.in.move);
         if (m.in.respawn) c->respawn = true;
         if (m.in.observe) c->observe = true;
+        if (m.in.build) c->build = true;
+        if (m.in.cycle) c->cycle = true;
         if (c->queued == INPUT_QUEUE) {   /* host running slower than the client: drop the oldest */
             memmove(c->queue, c->queue + 1, sizeof c->queue[0] * (INPUT_QUEUE - 1));
             c->queued--;
@@ -300,7 +302,9 @@ void NetHostInputs(PlayerInput inputs[MAX_PLAYERS])
         inputs[c->player].respawn = c->respawn;
         c->respawn = false;
         inputs[c->player].observe = c->observe;
-        c->observe = false;
+        inputs[c->player].build = c->build;
+        inputs[c->player].cycle = c->cycle;
+        c->observe = c->build = c->cycle = false;
     }
 }
 
@@ -325,6 +329,8 @@ void NetHostSend(const Sim *s, const NetView *view, float dt)
                      .zapped = s->zapped, .beaconsLit = s->beaconsLit, .spawn = s->spawn };
     memcpy(h.players, s->players, sizeof h.players);
     memcpy(h.made, s->made, sizeof h.made);
+    memcpy(h.used, s->used, sizeof h.used);
+    memcpy(h.ready, s->ready, sizeof h.ready);
     for (int i = 0; i < s->world->shrineCount; i++) if (s->world->shrines[i].found) h.shrinesFound |= 1u << i;
     for (int i = 0; i < s->world->eyeCount; i++) if (s->world->eyes[i].regrow > 0) h.eyesGone |= 1u << i;
     for (int i = 0; i < MAX_PLAYERS; i++)
@@ -351,6 +357,10 @@ void NetHostSend(const Sim *s, const NetView *view, float dt)
     Put(&w, &n, 1);
     Put(&w, host.queued, host.queuedCount * (int)sizeof(SimEvent));
     host.queuedCount = 0;
+
+    unsigned short nb = (unsigned short)s->world->blockCount;   /* built blocks: a few bytes each */
+    Put(&w, &nb, 2);
+    Put(&w, s->world->blocks, nb * (int)sizeof(Block));
 
     for (int i = 0; i < MAX_PLAYERS; i++) {
         Conn *c = &host.conns[i];
@@ -520,6 +530,8 @@ static void ApplySnapshot(Sim *s, const unsigned char *data, int len)
     s->building = h.building;
     s->quarks = h.quarks;
     memcpy(s->made, h.made, sizeof s->made);
+    memcpy(s->used, h.used, sizeof s->used);
+    memcpy(s->ready, h.ready, sizeof s->ready);
     s->zapped = h.zapped;
     s->beaconsLit = h.beaconsLit;
     s->spawn = h.spawn;
@@ -563,6 +575,20 @@ static void ApplySnapshot(Sim *s, const unsigned char *data, int len)
         SimEvent ev;
         Get(&r, &ev, sizeof ev);
         if (!r.bad && s->eventCount < MAX_EVENTS) s->events[s->eventCount++] = ev;
+    }
+
+    unsigned short nb = 0;   /* built blocks: replace ours with the host's */
+    Get(&r, &nb, 2);
+    if (!r.bad && nb <= MAX_BLOCKS) {
+        static Block got[MAX_BLOCKS];
+        Get(&r, got, nb * (int)sizeof(Block));
+        if (!r.bad) {
+            World *w = s->world;
+            for (int i = 0; i < w->blockCount; i++) w->blockAt[w->blocks[i].ty][w->blocks[i].tx] = 0;
+            w->blockCount = 0;
+            for (int i = 0; i < nb; i++)
+                if (got[i].kind < BLOCK_KINDS) WorldAddBlock(w, got[i].tx, got[i].ty, got[i].kind);
+        }
     }
     cl.blend = 0;
     NetClientInterpolate(s, 0);

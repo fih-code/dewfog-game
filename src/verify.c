@@ -5,7 +5,7 @@
  * Prints one line of JSON per file, for example
  *   {"file":"a.dewfog","valid":true,"game_id":"9f3c...","rules":"1a2b3c4d","seed":123,
  *    "created":1763800000,"players":2,"seconds":1234.5,
- *    "molecules":{"Water":2,...},"atoms":{"H":4,...}}
+ *    "molecules":{"Water":2,...},"atoms":{"H":4,...},"blocks":{"Ice block":3,...}}
  * or {"file":"b.dewfog","valid":false,"reason":"..."}.
  * Exit code 0 if every file is valid, 1 otherwise.
  *
@@ -60,6 +60,12 @@ int main(int argc, char **argv)
             printf("%s", e ? "," : "");
             JsonString(ELEMENTS[e].symbol);
             printf(":%d", r.atoms[e]);
+        }
+        printf("},\"blocks\":{");   /* blocks still standing when saved */
+        for (int b = 0; b < BLOCK_KINDS; b++) {
+            printf("%s", b ? "," : "");
+            JsonString(BLOCKS[b].name);
+            printf(":%d", r.blocks[b]);
         }
         printf("}}\n");
     }

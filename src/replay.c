@@ -20,15 +20,17 @@
  *                             bit 4     the aim turned a little: 1 signed byte follows
  *                             bit 5     the aim is new: u16 follows
  *                             bit 6     observe was pressed
+ *                             bit 7     one more byte follows: bit 0 build, bit 1 cycle
  * Anything that didn't change keeps its last value, so a quiet step is one byte and a
  * mouse-aiming step about four. */
 
 enum { OP_ADD = 0x01, OP_REMOVE = 0x02, OP_START = 0x03, OP_STEP = 0x80,
        STEP_DT_SMALL = 0x40, STEP_DT_FULL = 0x20, STEP_SPARE = 0x10 };
-enum { CH_FLAGS = 0x07, CH_MOVE = 0x08, CH_AIM_SMALL = 0x10, CH_AIM_FULL = 0x20, CH_OBSERVE = 0x40 };
+enum { CH_FLAGS = 0x07, CH_MOVE = 0x08, CH_AIM_SMALL = 0x10, CH_AIM_FULL = 0x20, CH_OBSERVE = 0x40, CH_EXT = 0x80 };
+enum { EXT_BUILD = 0x01, EXT_CYCLE = 0x02 };
 
 static const unsigned char MAGIC[8] = { 'D', 'E', 'W', 'F', 'O', 'G', 0x1a, 0x01 };
-#define FORMAT 1u
+#define FORMAT 2u   /* 2: also lists the blocks still standing */
 #define ID_PREFIX 4096   /* the game id covers the start of the recording */
 
 static void Put(Replay *r, const void *data, int n)
@@ -101,10 +103,13 @@ void ReplayRecStep(Replay *r, const Sim *s, const PackedInput in[MAX_PLAYERS], u
         const PackedInput *p = &in[i], *was = &r->last[i];
         int ch = p->flags & CH_FLAGS;
         if (p->flags & IN_OBSERVE) ch |= CH_OBSERVE;
+        int ext = ((p->flags & IN_BUILD) ? EXT_BUILD : 0) | ((p->flags & IN_CYCLE) ? EXT_CYCLE : 0);
+        if (ext) ch |= CH_EXT;
         if (p->mx != was->mx || p->my != was->my) ch |= CH_MOVE;
         int turn = AimTurn(was->aim, p->aim);
         if (turn != 0) ch |= (turn >= -128 && turn <= 127) ? CH_AIM_SMALL : CH_AIM_FULL;
         Put8(r, ch);
+        if (ch & CH_EXT) Put8(r, ext);
         if (ch & CH_MOVE) { Put8(r, p->mx); Put8(r, p->my); }
         if (ch & CH_AIM_SMALL) Put8(r, turn);
         if (ch & CH_AIM_FULL) { Put8(r, p->aim & 0xff); Put8(r, p->aim >> 8); }
@@ -121,6 +126,13 @@ static void W32(FILE *f, unsigned v)
 {
     unsigned char b[4] = { (unsigned char)v, (unsigned char)(v >> 8), (unsigned char)(v >> 16), (unsigned char)(v >> 24) };
     fwrite(b, 1, 4, f);
+}
+
+/* Blocks still standing in the world, by kind: what a game has built. */
+static void StandingBlocks(const World *w, int out[BLOCK_KINDS])
+{
+    for (int k = 0; k < BLOCK_KINDS; k++) out[k] = 0;
+    for (int i = 0; i < w->blockCount; i++) out[w->blocks[i].kind]++;
 }
 
 bool ReplaySave(const Replay *r, const Sim *s, const char *path)
@@ -140,6 +152,10 @@ bool ReplaySave(const Replay *r, const Sim *s, const char *path)
     for (int i = 0; i < MOLECULE_COUNT; i++) W32(f, (unsigned)s->made[i]);
     fputc(ELEMENT_COUNT, f);
     for (int i = 0; i < ELEMENT_COUNT; i++) W32(f, (unsigned)s->atomsMade[i]);
+    int standing[BLOCK_KINDS];
+    StandingBlocks(s->world, standing);
+    fputc(BLOCK_KINDS, f);
+    for (int i = 0; i < BLOCK_KINDS; i++) W32(f, (unsigned)standing[i]);
     W32(f, (unsigned)r->len);
     if (r->len) fwrite(r->buf, 1, (size_t)r->len, f);
     bool ok = !ferror(f);
@@ -186,11 +202,20 @@ static bool ParseHeader(Rd *rd, ReplayInfo *out)
     unsigned lo = R32(rd), hi = R32(rd);
     out->created = (long long)(((unsigned long long)hi << 32) | lo);
     if (rd->bad) return Fail(out, "The file is cut short.");
+    if (format != FORMAT && out->rules != DEWFOG_RULES) {   /* the rules are the useful thing to report */
+        snprintf(out->reason, sizeof out->reason,
+                 "The file was made with different game rules (%08x; this checker has %08x).", out->rules, (unsigned)DEWFOG_RULES);
+        out->valid = false;
+        return false;
+    }
+    if (format < FORMAT) return Fail(out, "The file was made by an older version of Dewfog.");
     if (format != FORMAT) return Fail(out, "The file was made by a newer version of Dewfog.");
     if (R8(rd) != MOLECULE_COUNT) return Fail(out, "The file lists a different set of molecules.");
     for (int i = 0; i < MOLECULE_COUNT; i++) out->molecules[i] = (int)R32(rd);
     if (R8(rd) != ELEMENT_COUNT) return Fail(out, "The file lists a different set of atoms.");
     for (int i = 0; i < ELEMENT_COUNT; i++) out->atoms[i] = (int)R32(rd);
+    if (R8(rd) != BLOCK_KINDS) return Fail(out, "The file lists a different set of blocks.");
+    for (int i = 0; i < BLOCK_KINDS; i++) out->blocks[i] = (int)R32(rd);
     unsigned streamLen = R32(rd);
     if (rd->bad) return Fail(out, "The file is cut short.");
     if (streamLen > REPLAY_MAX_BYTES || streamLen != (unsigned)(rd->len - rd->pos))
@@ -247,9 +272,10 @@ bool ReplayVerifyMemory(const unsigned char *data, int len, ReplayInfo *out)
         out->valid = false;
         return false;
     }
-    int claimedMol[MOLECULE_COUNT], claimedAtoms[ELEMENT_COUNT];
+    int claimedMol[MOLECULE_COUNT], claimedAtoms[ELEMENT_COUNT], claimedBlocks[BLOCK_KINDS];
     memcpy(claimedMol, out->molecules, sizeof claimedMol);
     memcpy(claimedAtoms, out->atoms, sizeof claimedAtoms);
+    memcpy(claimedBlocks, out->blocks, sizeof claimedBlocks);
 
     WorldGenerate(&vWorld, out->seed);
     SimInit(&vSim, &vWorld);
@@ -290,9 +316,11 @@ bool ReplayVerifyMemory(const unsigned char *data, int len, ReplayInfo *out)
                 if (!(op & (1u << i))) continue;
                 if (!s->players[i].active) return Fail(out, "The recording is broken (input).");
                 unsigned ch = R8(&rd);
-                if ((ch & 0x80) || ((ch & CH_AIM_SMALL) && (ch & CH_AIM_FULL)))
-                    return Fail(out, "The recording is broken (input).");
-                cur[i].flags = (unsigned char)((ch & CH_FLAGS) | ((ch & CH_OBSERVE) ? IN_OBSERVE : 0));
+                if ((ch & CH_AIM_SMALL) && (ch & CH_AIM_FULL)) return Fail(out, "The recording is broken (input).");
+                unsigned ext = (ch & CH_EXT) ? R8(&rd) : 0;
+                if (ext & ~(unsigned)(EXT_BUILD | EXT_CYCLE)) return Fail(out, "The recording is broken (input).");
+                cur[i].flags = (unsigned char)((ch & CH_FLAGS) | ((ch & CH_OBSERVE) ? IN_OBSERVE : 0) |
+                                               ((ext & EXT_BUILD) ? IN_BUILD : 0) | ((ext & EXT_CYCLE) ? IN_CYCLE : 0));
                 if (ch & CH_MOVE) { cur[i].mx = (signed char)R8(&rd); cur[i].my = (signed char)R8(&rd); }
                 if (ch & CH_AIM_SMALL) cur[i].aim = (unsigned short)((cur[i].aim + (signed char)R8(&rd)) & 4095);
                 if (ch & CH_AIM_FULL) {
@@ -317,6 +345,9 @@ bool ReplayVerifyMemory(const unsigned char *data, int len, ReplayInfo *out)
     for (int i = 0; i < ELEMENT_COUNT; i++) out->atoms[i] = s->atomsMade[i];
     if (memcmp(claimedMol, out->molecules, sizeof claimedMol) != 0 || memcmp(claimedAtoms, out->atoms, sizeof claimedAtoms) != 0)
         return Fail(out, "The file claims different atoms or molecules than its game really made.");
+    StandingBlocks(s->world, out->blocks);
+    if (memcmp(claimedBlocks, out->blocks, sizeof claimedBlocks) != 0)
+        return Fail(out, "The file claims different buildings than its game really built.");
     out->valid = true;
     return true;
 }

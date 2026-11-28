@@ -65,6 +65,7 @@ typedef struct {
     float seconds;           /* time spent building */
     int molecules[MOLECULE_COUNT];
     int atoms[ELEMENT_COUNT];
+    int blocks[BLOCK_KINDS];  /* blocks still standing when it was saved */
 } ReplayInfo;
 
 /* Read only the header: what the file claims (fast, not checked). */

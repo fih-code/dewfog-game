@@ -29,11 +29,18 @@ Entity EnemyCreate(ParticleType type, Vector2 pos, unsigned *rng)
                      .dashTimer = PHOTON_CYCLE, .phase = DRandInt(rng, 628) / 100.0f, .partner = -1 };
 }
 
-static bool Blocked(const World *w, Vector2 p, float r)
+static bool SolidFor(const World *w, float x, float y, bool particle)
 {
-    return WorldSolidAt(w, p.x - r, p.y - r) || WorldSolidAt(w, p.x + r, p.y - r) ||
-           WorldSolidAt(w, p.x - r, p.y + r) || WorldSolidAt(w, p.x + r, p.y + r);
+    return WorldSolidAt(w, x, y) || (particle && WorldBlockAt(w, x, y));   /* built blocks stop particles */
 }
+
+static bool BlockedFor(const World *w, Vector2 p, float r, bool particle)
+{
+    return SolidFor(w, p.x - r, p.y - r, particle) || SolidFor(w, p.x + r, p.y - r, particle) ||
+           SolidFor(w, p.x - r, p.y + r, particle) || SolidFor(w, p.x + r, p.y + r, particle);
+}
+
+static bool Blocked(const World *w, Vector2 p, float r) { return BlockedFor(w, p, r, true); }
 
 void EntityMove(Entity *e, const World *w, Vector2 delta)
 {
@@ -45,12 +52,13 @@ void EntityMove(Entity *e, const World *w, Vector2 delta)
     }
     /* resolve each axis separately so we slide along walls */
     float r = e->radius * 0.8f;
+    bool particle = e->kind == EN_ENEMY;
     Vector2 p = e->pos;
     p.x += delta.x;
-    if (!Blocked(w, p, r)) e->pos.x = p.x;
+    if (!BlockedFor(w, p, r, particle)) e->pos.x = p.x;
     p = e->pos;
     p.y += delta.y;
-    if (!Blocked(w, p, r)) e->pos.y = p.y;
+    if (!BlockedFor(w, p, r, particle)) e->pos.y = p.y;
 }
 
 void EntityTick(Entity *e, float dt)

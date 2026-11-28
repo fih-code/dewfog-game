@@ -145,7 +145,9 @@ tr:hover td { background: #0f1e22; }
 .earth { display: grid; grid-template-columns: minmax(260px, 400px) 1fr; gap: 32px; align-items: center; }
 @media (max-width: 820px) { .earth { grid-template-columns: 1fr; } }
 .planet-wrap { width: 100%; max-width: 400px; margin: 0 auto; }
-#planet { width: 100%; height: auto; display: block; overflow: visible; --land: #6e6a66; --plants: 0; }
+#planet { width: 100%; height: auto; display: block; overflow: visible; --land: #6e6a66; --plants: 0; --homes: 0; }
+#planet .homes { opacity: var(--homes); transition: opacity 1s; }
+#planet .homes rect { fill: #e8d2b0; } #planet .homes path { fill: #b5553c; }
 #planet .land { fill: var(--land); transition: fill 1s; }
 #planet .plants circle { fill: #3f9e4f; opacity: var(--plants); transition: opacity 1s; }
 #planet .craters circle { fill: #3c4046; stroke: #5a5f66; stroke-width: 2; }
@@ -228,7 +230,7 @@ footer .motto { font: italic 20px var(--serif); color: var(--ink-2); margin-bott
 
   <section id="earth">
     <h2>the earth</h2>
-    <p class="sub">every verified molecule goes into one shared planet. fill all five layers and it comes alive.</p>
+    <p class="sub">every verified molecule and built block goes into one shared planet. fill all six layers and it comes alive.</p>
     <div class="earth card">
       <div class="planet-wrap">
         <svg id="planet" viewBox="0 0 400 400" role="img" aria-label="the shared planet">
@@ -255,6 +257,13 @@ footer .motto { font: italic 20px var(--serif); color: var(--ink-2); margin-bott
               <path class="land" d="M230 190 C270 170 340 190 350 240 C360 290 300 320 260 300 C220 280 200 220 230 190Z"/>
               <path class="land" d="M420 100 C470 80 540 110 550 160 C560 200 520 240 470 230 C430 220 400 180 410 140 C412 120 415 108 420 100Z"/>
               <path class="land" d="M480 270 C510 260 560 270 560 300 C560 320 520 330 495 320 C475 312 465 280 480 270Z"/>
+              <g class="homes">
+                <rect x="88" y="150" width="9" height="7"/><path d="M86 151 l6.5 -6 l6.5 6z"/>
+                <rect x="268" y="262" width="9" height="7"/><path d="M266 263 l6.5 -6 l6.5 6z"/>
+                <rect x="250" y="118" width="8" height="6"/><path d="M248 119 l6 -5 l6 5z"/>
+                <rect x="488" y="168" width="9" height="7"/><path d="M486 169 l6.5 -6 l6.5 6z"/>
+                <rect x="40" y="200" width="8" height="6"/><path d="M38 201 l6 -5 l6 5z"/>
+              </g>
               <g class="plants">
                 <circle cx="70" cy="150" r="14"/><circle cx="100" cy="190" r="11"/><circle cx="60" cy="225" r="9"/>
                 <circle cx="255" cy="100" r="12"/><circle cx="285" cy="240" r="15"/><circle cx="310" cy="270" r="10"/>
@@ -303,6 +312,7 @@ footer .motto { font: italic 20px var(--serif); color: var(--ink-2); margin-bott
       <div class="tile lead"><div class="n" id="tMol">0</div><div class="l">molecules built</div></div>
       <div class="tile"><div class="n" id="tAtoms">0</div><div class="l">atoms built</div></div>
       <div class="tile"><div class="n" id="tParticles">0</div><div class="l">particles fetched into them</div></div>
+      <div class="tile"><div class="n" id="tBlocks">0</div><div class="l">blocks built</div></div>
       <div class="tile"><div class="n" id="tGames">0</div><div class="l">verified games</div></div>
       <div class="tile"><div class="n" id="tTime">0</div><div class="l">hours of building</div></div>
     </div>
@@ -367,6 +377,7 @@ const EARTH = [
   { key: "plants",  molecule: "Carbon dioxide", target: 30, color: "#3f9e4f", why: "plants grow from carbon dioxide" },
   { key: "soil",    molecule: "Ammonia",        target: 20, color: "#b07a45", why: "ammonia makes soil rich" },
   { key: "warmth",  molecule: "Methane",        target: 20, color: "#d95926", why: "methane keeps the planet warm" },
+  { key: "homes",   blocks: true,                 target: 40, color: "#d9b38c", why: "built blocks make homes to live in" },
 ];
 const $ = id => document.getElementById(id);
 const fmt = n => n.toLocaleString("en-US");
@@ -454,6 +465,7 @@ document.addEventListener("drop", async e => {
 /* ---------- adding up ---------- */
 const molTotal = r => MOLECULES.reduce((a, m) => a + (r.molecules[m.name] || 0), 0);
 const atomTotal = r => ELEMENTS.reduce((a, x) => a + (r.atoms[x.s] || 0), 0);
+const blockTotal = r => Object.values(r.blocks || {}).reduce((a, b) => a + b, 0);   /* older exports have none */
 
 function games() {
   /* same game id: keep the save that got furthest */
@@ -495,10 +507,12 @@ function render() {
   const mol = {}, atoms = {};
   MOLECULES.forEach(m => mol[m.name] = 0);
   ELEMENTS.forEach(x => atoms[x.s] = 0);
+  let blockSum = 0;
   let seconds = 0;
   for (const r of g) {
     MOLECULES.forEach(m => mol[m.name] += r.molecules[m.name] || 0);
     ELEMENTS.forEach(x => atoms[x.s] += r.atoms[x.s] || 0);
+    blockSum += blockTotal(r);
     seconds += r.seconds;
   }
   const molSum = Object.values(mol).reduce((a, b) => a + b, 0);
@@ -509,6 +523,7 @@ function render() {
   animateNumber($("tMol"), molSum);
   animateNumber($("tAtoms"), atomSum);
   animateNumber($("tParticles"), particles);
+  animateNumber($("tBlocks"), blockSum);
   animateNumber($("tGames"), g.length);
   animateNumber($("tTime"), seconds / 3600, 1);
 
@@ -545,7 +560,7 @@ function render() {
   }
   mix.setAttribute("aria-label", "atoms by element: " + ELEMENTS.map(x => `${x.name} ${atoms[x.s]}`).join(", "));
 
-  drawEarth(mol);
+  drawEarth(mol, blockSum);
   drawTime(g);
   drawTable(g);
   drawRejects();
@@ -570,9 +585,11 @@ document.querySelectorAll("#planet [data-strip]").forEach(g => {
   }
 });
 
-function drawEarth(mol) {
+function drawEarth(mol, blocks) {
   const p = {};
-  EARTH.forEach(s => p[s.key] = Math.min(1, (mol[s.molecule] || 0) / s.target));
+  const have = s => s.blocks ? blocks : (mol[s.molecule] || 0);
+  const what = s => s.blocks ? { f: "blocks", name: "built blocks" } : { f: MOLECULES.find(x => x.name === s.molecule).f, name: s.molecule.toLowerCase() };
+  EARTH.forEach(s => p[s.key] = Math.min(1, have(s) / s.target));
   const overall = EARTH.reduce((a, s) => a + p[s.key], 0) / EARTH.length;
   const alive = EARTH.every(s => p[s.key] >= 1);
 
@@ -584,6 +601,7 @@ function drawEarth(mol) {
   $("clouds").setAttribute("opacity", 0.9 * p.air);
   svg.style.setProperty("--plants", p.plants);                                 /* green spreads */
   svg.style.setProperty("--land", mixColor("#6e6a66", "#8a6239", p.soil));     /* rock turns to soil */
+  svg.style.setProperty("--homes", p.homes);                                   /* little houses appear */
   const ice = 8 + 34 * (1 - p.warmth);                                          /* ice caps melt */
   $("iceN").style.ry = ice + "px"; $("iceS").style.ry = ice + "px";
   $("warm").setAttribute("opacity", 0.3 * p.warmth);
@@ -596,14 +614,14 @@ function drawEarth(mol) {
 
   const list = $("stages"); list.replaceChildren();
   for (const s of EARTH) {
-    const have = mol[s.molecule] || 0, m = MOLECULES.find(x => x.name === s.molecule);
+    const n = have(s), m = what(s);
     const row = el("div", "stage" + (p[s.key] >= 1 ? " done" : ""));
     const nm = el("div", "nm", s.key); nm.append(el("small", null, m.f));
     const track = el("div", "track"), fill = el("i");
     fill.style.width = (100 * p[s.key]) + "%"; fill.style.background = s.color;
     track.append(fill);
-    row.append(nm, track, el("div", "v", p[s.key] >= 1 ? "✓ done" : `${fmt(have)} / ${fmt(s.target)}`));
-    hoverTip(row, () => `<b>${esc(s.key)}</b>: ${esc(s.why)}<br>${fmt(have)} of ${fmt(s.target)} ${esc(s.molecule.toLowerCase())} (${m.f})`);
+    row.append(nm, track, el("div", "v", p[s.key] >= 1 ? "✓ done" : `${fmt(n)} / ${fmt(s.target)}`));
+    hoverTip(row, () => `<b>${esc(s.key)}</b>: ${esc(s.why)}<br>${fmt(n)} of ${fmt(s.target)} ${esc(m.name)}` + (s.blocks ? "" : ` (${m.f})`));
     list.append(row);
   }
 
@@ -612,8 +630,8 @@ function drawEarth(mol) {
     next.append("the planet is alive! birds are flying. keep building to make the next one.");
   } else {
     const s = EARTH.reduce((a, b) => p[b.key] < p[a.key] ? b : a);
-    const need = s.target - (mol[s.molecule] || 0), m = MOLECULES.find(x => x.name === s.molecule);
-    next.append("next up: ", el("b", null, `${s.key}`), ` needs ${fmt(need)} more ${s.molecule.toLowerCase()} (${m.f}), because ${s.why}.`);
+    const need = s.target - have(s), m = what(s);
+    next.append("next up: ", el("b", null, `${s.key}`), ` needs ${fmt(need)} more ${m.name}` + (s.blocks ? "" : ` (${m.f})`) + `, because ${s.why}.`);
   }
 }
 
@@ -658,6 +676,7 @@ function drawTable(g) {
               el("td", "num", fmt(molTotal(r))), el("td", "num", fmt(atomTotal(r))));
     const made = el("td");
     MOLECULES.forEach(m => { const n = r.molecules[m.name]; if (n) made.append(el("span", "pill", `${n}× ${m.f}`)); });
+    for (const [name, n] of Object.entries(r.blocks || {})) if (n) made.append(el("span", "pill", `${n}× ${name.toLowerCase()}`));
     if (!made.childNodes.length) made.append(el("span", "pill", "atoms only"));
     const id = el("td", "mono", r.game_id.slice(0, 8));
     id.title = `${r.game_id}\nfile: ${r.file}\nrules: ${r.rules}\nworld: ${r.seed}`;

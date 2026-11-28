@@ -2,6 +2,7 @@
 #define WORLD_H
 
 #include "raylib.h"
+#include "build.h"
 #include <stdbool.h>
 
 #define MAP_W 256
@@ -33,8 +34,14 @@ typedef struct {
     float regrow;   /* seconds until it's back; 0 = there to pick up */
 } ObserverEye;
 
+/* A block someone built (see build.h). Blocks are sim state, like a beacon's `found`. */
+typedef struct { short tx, ty; unsigned char kind; } Block;
+
 typedef struct {
     unsigned char tiles[MAP_H][MAP_W];
+    unsigned char blockAt[MAP_H][MAP_W];   /* 0 = none, else BlockKind + 1 */
+    Block blocks[MAX_BLOCKS];              /* the same blocks, as a list */
+    int blockCount;
     unsigned char seen[MAP_H][MAP_W];
     int seenCount;
     Shrine shrines[MAX_SHRINES];
@@ -59,6 +66,11 @@ Tile    WorldTileAt(const World *w, int tx, int ty);
 bool    TileSolid(Tile t);
 bool    WorldSolidAt(const World *w, float x, float y);
 Vector2 WorldFindSpawn(const World *w);
+
+/* Built blocks: particles can't pass them (players and slime can). */
+int  WorldBlockAt(const World *w, float x, float y);    /* 0 = none, else BlockKind + 1 */
+bool WorldAddBlock(World *w, int tx, int ty, int kind); /* false if full or taken */
+int  WorldRemoveBlock(World *w, int tx, int ty);        /* the kind removed, or -1 */
 
 void    WorldReveal(World *w, Vector2 pos, int radiusTiles);
 float   WorldExploredPercent(const World *w);

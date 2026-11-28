@@ -65,6 +65,8 @@ typedef struct {
     int shoot[4];
     int back[2];          /* come back after being bumped out (pressed) */
     int observe[2];       /* observe: freeze the particles around you (pressed) */
+    int build[2];         /* place a block in front of you, or pick it up (pressed) */
+    int cycle[2];         /* choose the next kind of block (pressed) */
     bool mouse;           /* hold the left mouse button to aim, right-click to observe */
     const char *backName; /* shown in the "come back" message */
 } Keys;
@@ -72,14 +74,14 @@ typedef struct {
 /* Solo: both key sets work for the one player. */
 static const Keys KEYS_SOLO = {
     { KEY_W, KEY_UP }, { KEY_S, KEY_DOWN }, { KEY_A, KEY_LEFT }, { KEY_D, KEY_RIGHT },
-    { KEY_SPACE, KEY_J, -1, -1 }, { KEY_R, -1 }, { KEY_E, KEY_K }, true, "R",
+    { KEY_SPACE, KEY_J, -1, -1 }, { KEY_R, -1 }, { KEY_E, KEY_K }, { KEY_F, KEY_L }, { KEY_Q, KEY_TAB }, true, "R",
 };
 static const Keys KEYS_DUO[LOCAL_MAX] = {
     { { KEY_W, -1 }, { KEY_S, -1 }, { KEY_A, -1 }, { KEY_D, -1 },
-      { KEY_SPACE, -1, -1, -1 }, { KEY_SPACE, KEY_R }, { KEY_E, -1 }, true, "Space" },
+      { KEY_SPACE, -1, -1, -1 }, { KEY_SPACE, KEY_R }, { KEY_E, -1 }, { KEY_F, -1 }, { KEY_Q, -1 }, true, "Space" },
     { { KEY_UP, -1 }, { KEY_DOWN, -1 }, { KEY_LEFT, -1 }, { KEY_RIGHT, -1 },
       { KEY_ENTER, KEY_RIGHT_CONTROL, KEY_KP_0, KEY_KP_ENTER }, { KEY_ENTER, KEY_KP_ENTER },
-      { KEY_RIGHT_SHIFT, KEY_KP_1 }, false, "Enter" },
+      { KEY_RIGHT_SHIFT, KEY_KP_1 }, { KEY_SLASH, KEY_KP_2 }, { KEY_PERIOD, KEY_KP_3 }, false, "Enter" },
 };
 
 /* Everything that is only about this computer's screen, not the shared game. */
@@ -106,6 +108,9 @@ typedef struct {
     bool seenStrong[SLIME_COUNT]; /* ...and what it is extra good at */
     bool seenRepel;               /* explained same charges pushing apart */
     bool seenObserve, seenEye;    /* explained observing and observer eyes */
+    bool seenBlock[BLOCK_KINDS];  /* explained each kind of block */
+    bool seenBuildIntro;          /* told the team they can build */
+    float buildHint[MAX_PLAYERS]; /* per sim player: show where the next block goes, for a while */
     bool finale;        /* showing the all-five celebration */
     bool finaleShown;   /* only celebrate once */
     float fireworkTimer;
@@ -122,6 +127,21 @@ static void ShowMessage(Game *g, const char *text)
 }
 
 static const Entity *Pl(const Game *g, int k) { return &sim.players[g->pid[k]].e; }
+
+/* "1 H2O + 1 CO2": what a batch of blocks costs. */
+static const char *RecipeText(int kind)
+{
+    static char buf[64];
+    buf[0] = 0;
+    for (int m = 0; m < MOLECULE_COUNT; m++) {
+        int n = BLOCKS[kind].recipe[m];
+        if (!n) continue;
+        snprintf(buf + strlen(buf), sizeof buf - strlen(buf), "%s%d %s", buf[0] ? " + " : "", n, MOLECULES[m].formula);
+    }
+    return buf;
+}
+
+static void ShowBuildHint(Game *g, int id) { if (id >= 0 && id < MAX_PLAYERS) g->buildHint[id] = 6.0f; }
 
 /* Is sim player `id` someone playing on this computer? */
 static bool IsLocal(const Game *g, int id)
@@ -173,6 +193,7 @@ typedef struct {
     int navX;     /* -1 / +1 on the frame the stick or d-pad is pushed left / right */
     bool a, b, start;
     bool observe; /* Y or left bumper pressed */
+    bool x;       /* X (left face button) pressed: build */
 } PadState;
 
 static PadState pads[MAX_PADS];
@@ -195,6 +216,7 @@ static void PadsUpdate(void)
         p->a     = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
         p->b     = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT);
         p->start = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_MIDDLE_RIGHT);
+        p->x = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_LEFT);
         p->observe = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_UP) ||
                      IsGamepadButtonPressed(i, GAMEPAD_BUTTON_LEFT_TRIGGER_1);
     }
@@ -245,6 +267,8 @@ static void PadInput(const Game *g, int k, PlayerInput *in)
 
         if (pads[i].a || pads[i].start) in->respawn = true;
         if (pads[i].observe) in->observe = true;
+        if (pads[i].x) in->build = true;
+        if (pads[i].b) in->cycle = true;
     }
 }
 
@@ -286,6 +310,8 @@ static PlayerInput ReadInput(const Game *g, int k, int sw, int sh)
     }
     in.respawn = AnyPressed(ks->back, 2);
     in.observe = AnyPressed(ks->observe, 2) || (ks->mouse && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT));
+    in.build = AnyPressed(ks->build, 2);
+    in.cycle = AnyPressed(ks->cycle, 2);
     PadInput(g, k, &in);
 
     /* Two players share one screen: don't let them walk further apart than fits. */
@@ -497,6 +523,38 @@ static void HandleEvents(Game *g)
                 g->messageTimer = 5.0f;
             }
             break;
+        case EV_BUILD: {
+            const BlockDef *b = &BLOCKS[ev->a];
+            SfxBuild(ev->a);
+            FxBurst(ev->pos, b->color, 14, 120);
+            if (ev->b) FxPopup((Vector2){ ev->pos.x, ev->pos.y - 16 }, b->color,
+                               TextFormat("%s = %d %s!", RecipeText(ev->a), b->yield, ev->a == BLOCK_STONE ? "stones" : b->name));
+            if (IsLocal(g, ev->player)) {
+                ShowBuildHint(g, ev->player);
+                if (!g->seenBlock[ev->a]) { g->seenBlock[ev->a] = true; ShowMessage(g, b->blurb); g->messageTimer = 5.0f; }
+            }
+        } break;
+        case EV_UNBUILD:
+            SfxUnbuild();
+            FxBurst(ev->pos, BLOCKS[ev->a].color, 10, 90);
+            if (IsLocal(g, ev->player)) ShowBuildHint(g, ev->player);
+            break;
+        case EV_CANT_BUILD:
+            if (!IsLocal(g, ev->player)) break;
+            ShowBuildHint(g, ev->player);
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y - 16 }, MIST,
+                    ev->a == BUILD_NO_MOLECULES ? TextFormat("Needs %s", RecipeText(ev->b))
+                    : ev->a == BUILD_FULL ? "This world is full of buildings!" : "Can't build there");
+            if (ev->a == BUILD_NO_MOLECULES && g->messageTimer <= 0) {
+                ShowMessage(g, TextFormat("To make %s you need %s. Build molecules first!", BLOCKS[ev->b].name, RecipeText(ev->b)));
+                g->messageTimer = 4.0f;
+            }
+            break;
+        case EV_CYCLE:
+            if (!IsLocal(g, ev->player)) break;
+            ShowBuildHint(g, ev->player);
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y - 30 }, BLOCKS[ev->a].color, BLOCKS[ev->a].name);
+            break;
         case EV_EMPTY:
             if (!IsLocal(g, ev->player)) break;
             SfxEmpty();
@@ -591,6 +649,21 @@ static void HandleEvents(Game *g)
 }
 
 /* Particles count as discovered once they come near one of us. */
+/* The first time the team has molecules to spare, tell them they can build. */
+static void CheckBuildIntro(Game *g)
+{
+    if (g->seenBuildIntro || g->messageTimer > 0) return;
+    for (int m = 0; m < MOLECULE_COUNT; m++) {
+        if (sim.made[m] - sim.used[m] <= 0) continue;
+        g->seenBuildIntro = true;
+        ShowMessage(g, HasPad(g, 0) ? "You have molecules to build with! Press B to choose a block and X to place it."
+                                    : "You have molecules to build with! Press Q to choose a block and F to place it.");
+        g->messageTimer = 6.0f;
+        ShowBuildHint(g, g->pid[0]);
+        return;
+    }
+}
+
 static void CheckDiscoveries(Game *g)
 {
     for (int i = 0; i < MAX_ENEMIES; i++) {
@@ -787,6 +860,110 @@ static void DrawEyes(Camera2D cam, int sw, int sh)
     }
 }
 
+/* One block, drawn with a lit top edge and a darker front face so it stands up a little. */
+static void DrawBlock(int kind, float x, float y, unsigned h, float alpha)
+{
+    const BlockDef *b = &BLOCKS[kind];
+    Color body = ColorAlpha(b->color, alpha), dark = ColorAlpha(b->dark, alpha);
+    DrawRectangle((int)x + 3, (int)y + 6, TILE, TILE, ColorAlpha(BLACK, 0.3f * alpha));   /* shadow */
+    DrawRectangle((int)x, (int)y, TILE, TILE, dark);
+    DrawRectangle((int)x, (int)y, TILE, TILE - 7, body);                                  /* top */
+    switch (kind) {
+    case BLOCK_ICE:     /* see-through ice: shine lines and a little crack */
+        DrawRectangle((int)x, (int)y, TILE, TILE - 7, ColorAlpha(WHITE, 0.15f * alpha));
+        DrawLineEx((Vector2){ x + 5, y + 18 }, (Vector2){ x + 14, y + 5 }, 2, ColorAlpha(WHITE, 0.8f * alpha));
+        DrawLineEx((Vector2){ x + 11, y + 21 }, (Vector2){ x + 19, y + 10 }, 1, ColorAlpha(WHITE, 0.6f * alpha));
+        if (h % 3 == 0) DrawLineEx((Vector2){ x + 22, y + 6 }, (Vector2){ x + 26, y + 15 }, 1, ColorAlpha(b->dark, 0.6f * alpha));
+        break;
+    case BLOCK_STONE: { /* stone bricks: two rows, offset like a real wall */
+        Color mortar = ColorAlpha(b->dark, 0.9f * alpha);
+        DrawRectangle((int)x, (int)y + 12, TILE, 1, mortar);
+        DrawRectangle((int)x + 15, (int)y, 1, 12, mortar);
+        DrawRectangle((int)x + 7, (int)y + 12, 1, TILE - 19, mortar);
+        DrawRectangle((int)x + 23, (int)y + 12, 1, TILE - 19, mortar);
+        DrawRectangle((int)x, (int)y, TILE, 2, ColorAlpha(WHITE, 0.25f * alpha));
+        if (h % 4 == 0) DrawCircle((int)x + 6 + h % 18, (int)y + 5, 1.5f, ColorAlpha(b->dark, alpha));
+    } break;
+    default: {          /* hedge: a leafy bush, sometimes with a flower */
+        for (int k = 0; k < 6; k++) {
+            unsigned q = h * 31u + k * 7u;
+            float lx = x + 5 + q % 22, ly = y + 4 + (q >> 5) % 16;
+            DrawCircleV((Vector2){ lx, ly }, 5.0f, ColorAlpha(k % 2 ? b->dark : (Color){ 110, 200, 100, 255 }, alpha));
+        }
+        if (h % 3 == 0) {
+            float fx = x + 8 + h % 16, fy = y + 8 + (h >> 4) % 8;
+            DrawCircleV((Vector2){ fx, fy }, 2.5f, ColorAlpha((Color){ 250, 230, 120, 255 }, alpha));
+            DrawCircleV((Vector2){ fx, fy }, 1.0f, ColorAlpha((Color){ 230, 120, 80, 255 }, alpha));
+        }
+    } break;
+    }
+}
+
+static void DrawBlocks(Camera2D cam, int sw, int sh)
+{
+    Vector2 tl = GetScreenToWorld2D((Vector2){ 0, 0 }, cam), br = GetScreenToWorld2D((Vector2){ (float)sw, (float)sh }, cam);
+    for (int i = 0; i < world.blockCount; i++) {
+        const Block *b = &world.blocks[i];
+        float x = b->tx * (float)TILE, y = b->ty * (float)TILE;
+        if (x < tl.x - TILE || x > br.x || y < tl.y - TILE || y > br.y) continue;
+        DrawBlock(b->kind, x, y, (unsigned)(b->tx * 73856093) ^ (unsigned)(b->ty * 19349663), 1.0f);
+    }
+}
+
+/* For a few seconds after choosing or placing: a see-through block where F would put the next one. */
+static void DrawBuildHints(const Game *g)
+{
+    float t = (float)GetTime();
+    for (int k = 0; k < (g->net ? 1 : g->players); k++) {
+        int id = g->pid[k];
+        if (id < 0 || g->buildHint[id] <= 0) continue;
+        const Entity *p = &sim.players[id].e;
+        if (!p->alive) continue;
+        Vector2 front = Vector2Add(p->pos, Vector2Scale(p->facing, 30));
+        int tx = (int)floorf(front.x / TILE), ty = (int)floorf(front.y / TILE);
+        float x = tx * (float)TILE, y = ty * (float)TILE, a = fminf(1.0f, g->buildHint[id]);
+        if (world.blockAt[ty][tx]) {   /* F would pick this one up */
+            DrawRectangleLinesEx((Rectangle){ x - 2, y - 2, TILE + 4, TILE + 4 }, 2, ColorAlpha(MIST, 0.7f * a));
+            continue;
+        }
+        DrawBlock(p->buildKind, x, y, 1, 0.35f * a);
+        float pulse = 0.5f + 0.5f * sinf(t * 6.0f);
+        DrawRectangleLinesEx((Rectangle){ x, y, TILE, TILE }, 2, ColorAlpha(BLOCKS[p->buildKind].color, (0.5f + 0.4f * pulse) * a));
+    }
+}
+
+/* The building panel, under the molecule panel: the three kinds of block, what they cost,
+   how many are ready, and the molecules in stock. */
+static void DrawBuildPanel(const Game *g, Rectangle area)
+{
+    const Entity *me = Pl(g, 0);
+    DrawRectangleRounded(area, 0.08f, 6, (Color){ 7, 13, 16, 215 });
+    DrawRectangleRoundedLinesEx(area, 0.08f, 6, 1.5f, ColorAlpha(MINT, 0.35f));
+    float x = area.x + 10, y = area.y + 8;
+    DrawText("BUILD", (int)x, (int)y, 14, ColorAlpha(MINT, 0.8f));
+    const char *keys = HasPad(g, 0) ? "B choose  X place" : "Q choose  F place";
+    DrawText(keys, (int)(area.x + area.width - 10 - MeasureText(keys, 12)), (int)y + 1, 12, ColorAlpha(MIST, 0.6f));
+    y += 22;
+    for (int k = 0; k < BLOCK_KINDS; k++) {
+        bool sel = me->buildKind == k;
+        if (sel) DrawRectangleRounded((Rectangle){ area.x + 4, y - 3, area.width - 8, 24 }, 0.3f, 4, ColorAlpha(BLOCKS[k].color, 0.18f));
+        DrawRectangle((int)x, (int)y + 1, 16, 16, BLOCKS[k].color);
+        DrawRectangleLines((int)x, (int)y + 1, 16, 16, BLOCKS[k].dark);
+        DrawText(BLOCKS[k].name, (int)x + 24, (int)y + 2, 14, sel ? MIST : ColorAlpha(MIST, 0.7f));
+        const char *right = sim.ready[k] > 0 ? TextFormat("%d ready", sim.ready[k]) : RecipeText(k);
+        DrawText(right, (int)(area.x + area.width - 10 - MeasureText(right, 12)), (int)y + 4, 12,
+                 sim.ready[k] > 0 ? MINT : ColorAlpha(MIST, 0.55f));
+        y += 26;
+    }
+    char stock[96] = "";
+    for (int m = 0; m < MOLECULE_COUNT; m++) {
+        int n = sim.made[m] - sim.used[m];
+        if (n > 0) snprintf(stock + strlen(stock), sizeof stock - strlen(stock), "%s%d %s", stock[0] ? "  " : "", n, MOLECULES[m].formula);
+    }
+    DrawText("Molecules in stock:", (int)x, (int)y + 1, 12, ColorAlpha(MIST, 0.6f));
+    DrawText(stock[0] ? stock : "none yet", (int)x, (int)y + 16, 12, stock[0] ? MIST : ColorAlpha(MIST, 0.5f));
+}
+
 /* Slime pools: bubbling puddles. Walk in to fill your slime fetcher. */
 static void DrawPools(Camera2D cam, int sw, int sh)
 {
@@ -919,6 +1096,7 @@ static void DrawHud(Game *g, int sw, int sh)
     } else {
         WorldDrawMap(&world, dots, cols, nd, (Rectangle){ (float)sw - 176, 16, 160, 160 });
         DrawLabPanel(&sim.lab, sim.quarks, (Rectangle){ (float)sw - 216, 190, 200, 250 });
+        DrawBuildPanel(g, (Rectangle){ (float)sw - 216, 448, 200, 148 });
     }
 
     bool anyOut = false;
@@ -932,11 +1110,11 @@ static void DrawHud(Game *g, int sw, int sh)
         DrawText(g->message, (sw - w) / 2, sh / 3, fs, MIST);
     }
     const char *help = g->players == 1
-        ? (HasPad(g, 0) ? "Stick move   Hold A or right stick: slime   Y: observe   M map   N music   F11 fullscreen"
-                        : "WASD move   Hold Space/Click: slime   E/Right-click: observe   M map   N music   F11 fullscreen")
+        ? (HasPad(g, 0) ? "Stick move   A: slime   Y: observe   B/X: choose/place block   M map   N music"
+                        : "WASD move   Space/Click: slime   E/Right-click: observe   Q/F: choose/place block   M map   N music")
         : TextFormat("P1: %s      P2: %s      M map   N music   F11 fullscreen",
-                     HasPad(g, 0) ? "Gamepad 1 (Y observe)" : "WASD + Space, E observe",
-                     HasPad(g, 1) ? "Gamepad 2 (Y observe)" : "Arrows + Enter, R-Shift observe");
+                     HasPad(g, 0) ? "Gamepad 1" : "WASD, Space, E observe, Q/F build",
+                     HasPad(g, 1) ? "Gamepad 2" : "Arrows, Enter, R-Shift observe, ./ build");
     DrawText(help, 16, sh - 28, 18, ColorAlpha(MINT, 0.6f));
 }
 
@@ -1681,6 +1859,8 @@ int main(void)
         for (int k = 0; k < g.players; k++)
             if (Pl(&g, k)->alive) WorldReveal(&world, Pl(&g, k)->pos, CHARACTERS[g.character[k]].reveal);
         if (sim.building) CheckDiscoveries(&g);
+        if (sim.building) CheckBuildIntro(&g);
+        for (int i = 0; i < MAX_PLAYERS; i++) if (g.buildHint[i] > 0) g.buildHint[i] -= dt;
         for (int k = 0; k < g.players; k++) if (inputs[g.pid[k]].respawn) g.messageTimer = 0;
         FxUpdate(dt);
         if (g.messageTimer > 0) g.messageTimer -= dt;
@@ -1706,9 +1886,11 @@ int main(void)
             WorldDraw(&world, g.cam, sw, sh);
             DrawPools(g.cam, sw, sh);
             DrawEyes(g.cam, sw, sh);
+            DrawBlocks(g.cam, sw, sh);
             DrawLinks();
             for (int i = 0; i < MAX_ENEMIES; i++) EntityDraw(&sim.enemies[i]);
             for (int i = 0; i < MAX_PLAYERS; i++) if (sim.players[i].active) EntityDraw(&sim.players[i].e);
+            DrawBuildHints(&g);
             DrawPlayerTags(&g);
             DrawShots();
             FxDraw();

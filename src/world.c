@@ -149,6 +149,35 @@ bool WorldSolidAt(const World *w, float x, float y)
     return TileSolid(WorldTileAt(w, (int)floorf(x / TILE), (int)floorf(y / TILE)));
 }
 
+int WorldBlockAt(const World *w, float x, float y)
+{
+    int tx = (int)floorf(x / TILE), ty = (int)floorf(y / TILE);
+    if (tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H) return 0;
+    return w->blockAt[ty][tx];
+}
+
+bool WorldAddBlock(World *w, int tx, int ty, int kind)
+{
+    if (tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H || w->blockAt[ty][tx]) return false;
+    if (w->blockCount >= MAX_BLOCKS || kind < 0 || kind >= BLOCK_KINDS) return false;
+    w->blocks[w->blockCount++] = (Block){ (short)tx, (short)ty, (unsigned char)kind };
+    w->blockAt[ty][tx] = (unsigned char)(kind + 1);
+    return true;
+}
+
+int WorldRemoveBlock(World *w, int tx, int ty)
+{
+    if (tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H || !w->blockAt[ty][tx]) return -1;
+    int kind = w->blockAt[ty][tx] - 1;
+    w->blockAt[ty][tx] = 0;
+    for (int i = 0; i < w->blockCount; i++) {
+        if (w->blocks[i].tx != tx || w->blocks[i].ty != ty) continue;
+        w->blocks[i] = w->blocks[--w->blockCount];   /* the last one fills the gap */
+        break;
+    }
+    return kind;
+}
+
 /* Label the walkable area connected to (sx, sy) with `id`; returns its size in tiles.
    4-way only, since a body can't squeeze between two diagonal rocks. */
 static int FloodRegion(const World *w, unsigned short label[MAP_H][MAP_W], int sx, int sy, unsigned short id)
@@ -219,6 +248,8 @@ void WorldGenerate(World *w, unsigned seed)
     memset(w->tiles, 0, sizeof w->tiles);
     memset(w->seen, 0, sizeof w->seen);
     w->seenCount = 0;
+    memset(w->blockAt, 0, sizeof w->blockAt);
+    w->blockCount = 0;
     w->seed = seed;
 
     for (int y = 0; y < MAP_H; y++) {
