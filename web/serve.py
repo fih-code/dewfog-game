@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -103,13 +104,15 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         host = self.headers.get("Host", "")
         if origin and origin not in ("http://" + host,):
+            print(f"refused a check from another page ({origin}); open http://{host} instead", flush=True)
             return self.send(403, b"forbidden", "text/plain")
         length = int(self.headers.get("Content-Length") or 0)
+        name = os.path.basename(unquote(self.headers.get("X-File-Name", "export.dewfog")))[:200]
         if length <= 0 or length > MAX_BYTES:
             body = {"valid": False, "reason": "The file is empty or too big to be a Dewfog export."}
         else:
-            name = os.path.basename(self.headers.get("X-File-Name", "export.dewfog"))[:200]
             body = verify(self.rfile.read(length), name, self.checker)
+        print(f"checked {name}: " + ("verified" if body.get("valid") else "rejected: " + body.get("reason", "")), flush=True)
         self.send(200, json.dumps(body).encode(), "application/json")
 
 

@@ -80,6 +80,9 @@ button.ghost { background: transparent; color: var(--ink); border: 1px solid var
 button.ghost:hover { border-color: var(--mint); box-shadow: none; }
 .status { width: 100%; font: 13px var(--mono); color: var(--ink-3); min-height: 20px; }
 .status.err { color: var(--bad); }
+.banner { margin-top: 28px; padding: 16px 20px; border-radius: 14px; border: 1px solid #6a3a3a; background: #2a151599; color: var(--ink); font-size: 15px; }
+.banner a { color: var(--mint); font-weight: 600; }
+.banner code { font: 14px var(--mono); background: #0009; padding: 2px 6px; border-radius: 6px; }
 .progress { width: 100%; height: 4px; border-radius: 4px; background: var(--surface-2); overflow: hidden; display: none; }
 .progress i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--mint), var(--magenta)); transition: width .2s; }
 
@@ -175,6 +178,11 @@ footer .motto { font: italic 20px var(--serif); color: var(--ink-2); margin-bott
     <p class="lede">every .dewfog file holds a whole game: the world, and every move every player made.
       we play each one again, step by step. if the replay doesn't make exactly what the file claims, it doesn't count.</p>
 
+    <div class="banner hidden" id="fileBanner">
+      this page needs its checker to play games again. in the game folder run <code>make stats</code>,
+      then open <a href="http://127.0.0.1:8137">http://127.0.0.1:8137</a>.
+    </div>
+
     <div class="drop" id="drop">
       <p><b>point to a folder of exports</b> or drop .dewfog files here. they are checked on this computer and never uploaded anywhere.</p>
       <button id="pickDir">choose folder</button>
@@ -258,7 +266,10 @@ let sortKey = "created", sortDir = -1;
 
 /* ---------- loading and checking ---------- */
 async function hello() {
-  if (location.protocol === "file:") return setStatus("open this page through the checker: python3 web/serve.py", true);
+  if (location.protocol === "file:") {   /* opened by double-click: no checker to talk to */
+    $("fileBanner").classList.remove("hidden");
+    return setStatus("this page was opened as a file. run \"make stats\", then open http://127.0.0.1:8137", true);
+  }
   try {
     const r = await (await fetch("/api/hello")).json();
     setStatus(r.checker ? "checker ready." : "the checker is missing: run make verify, then restart serve.py", !r.checker);
@@ -279,9 +290,9 @@ async function checkFiles(files) {
       try {
         const r = await fetch("/api/verify", { method: "POST", body: f,
           headers: { "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(f.name) } });
-        if (!r.ok) throw new Error("HTTP " + r.status);
+        if (!r.ok) throw new Error(r.status === 403 ? "the checker refused this page (403)" : "HTTP " + r.status);
         res = await r.json();
-      } catch { res = { valid: false, unchecked: true }; }   /* not a verdict on the file */
+      } catch (err) { res = { valid: false, unchecked: true, error: err.message }; }   /* not a verdict on the file */
       res.file = f.webkitRelativePath || f.name;
       results.push(res);
       done++;
@@ -293,8 +304,10 @@ async function checkFiles(files) {
   await Promise.all([one(), one(), one()]);
   const ok = results.filter(r => r.valid).length, unchecked = results.filter(r => r.unchecked).length;
   if (unchecked) {
-    setStatus(`${unchecked} file${unchecked === 1 ? "" : "s"} couldn't be checked: the checker isn't answering. ` +
-              `start it with "make stats" and open http://127.0.0.1:8137`, true);
+    const why = location.protocol === "file:" ? "this page was opened as a file, so it can't reach the checker"
+              : (results.find(r => r.unchecked).error || "no answer");
+    setStatus(`${unchecked} file${unchecked === 1 ? "" : "s"} couldn't be checked (${why}). ` +
+              `run "make stats" and open http://127.0.0.1:8137`, true);
   } else {
     setStatus(`${files.length} file${files.length === 1 ? "" : "s"} checked: ${ok} verified, ${files.length - ok} rejected.`);
   }
