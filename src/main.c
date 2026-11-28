@@ -464,6 +464,10 @@ static void BringSaved(Game *g)
         if (exportPath[0] && strcmp(files.paths[i], exportPath) == 0) continue;   /* this game itself */
         ReplayInfo in;
         if (!ReplayReadInfo(files.paths[i], &in)) continue;
+        /* only games that can still be checked: this game's rules, or rules whose checker was kept
+           (taking from an uncheckable game would make this game fail the spend-once check) */
+        if (in.rules != DEWFOG_RULES &&
+            !FileExists(TextFormat("%scheckers/dewfog-verify-%08x", GetApplicationDirectory(), in.rules))) continue;
         int same = -1;
         for (int k = 0; k < n; k++) if (infos[k].gameId == in.gameId) same = k;
         if (same < 0) infos[n++] = in;
