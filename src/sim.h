@@ -124,7 +124,8 @@ typedef struct {
     bool building;      /* false before the first pick and while celebrating */
     int quarks;         /* zapped quarks; 3 make a free part */
     int made[MOLECULE_COUNT];
-    int used[MOLECULE_COUNT];      /* molecules turned into blocks (made - used = in stock) */
+    int used[MOLECULE_COUNT];      /* molecules turned into blocks */
+    int brought[MOLECULE_COUNT];   /* molecules taken from saved games (stock = brought + made - used) */
     int ready[BLOCK_KINDS];        /* blocks made and waiting to be placed (shared by everyone) */
     int zapped;
     int beaconsLit;
@@ -143,6 +144,9 @@ void SimInit(Sim *s, World *w);
 int  SimAddPlayer(Sim *s, int character);       /* returns player index, -1 if full */
 void SimRemovePlayer(Sim *s, int player);      /* someone left an online game */
 void SimStartMolecule(Sim *s, int molecule);
+/* Add molecules from saved games to the stock. Record it with ReplayRecBring (main does). */
+void SimBring(Sim *s, const int molecules[MOLECULE_COUNT]);
+int  SimStock(const Sim *s, int molecule);     /* molecules of this kind ready to build with */
 void SimStep(Sim *s, const PlayerInput inputs[MAX_PLAYERS], float dt);
 /* The same, with inputs and frame time already rounded (what replays call). */
 void SimStepPacked(Sim *s, const PackedInput inputs[MAX_PLAYERS], unsigned short dtq);

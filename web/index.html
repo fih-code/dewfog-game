@@ -467,7 +467,7 @@ const molTotal = r => MOLECULES.reduce((a, m) => a + (r.molecules[m.name] || 0),
 const atomTotal = r => ELEMENTS.reduce((a, x) => a + (r.atoms[x.s] || 0), 0);
 const blockTotal = r => Object.values(r.blocks || {}).reduce((a, b) => a + b, 0);   /* older exports have none */
 
-function games() {
+function dedupe() {
   /* same game id: keep the save that got furthest */
   const best = new Map();
   for (const r of results.filter(r => r.valid)) {
@@ -476,6 +476,39 @@ function games() {
     if (!cur || score(r) > score(cur)) best.set(k, r);
   }
   return [...best.values()];
+}
+
+/* Molecules can be carried from one game into a later one to build with ("brought").
+   Each game's leftovers (brought + made - used) may be taken only once in total, and only
+   from a game that is here and checked out. Oldest first, so sources come before users. */
+let ledgerRejects = [];
+function games() {
+  const all = dedupe().sort((a, b) => a.created - b.created || a.game_id.localeCompare(b.game_id));
+  const left = new Map(), ok = [];
+  ledgerRejects = [];
+  for (const r of all) {
+    const take = new Map();   /* this game's takings, added up per source game */
+    for (const b of r.brought || []) {
+      const t = take.get(b.game_id) || {};
+      for (const m of MOLECULES) t[m.name] = (t[m.name] || 0) + (b.molecules[m.name] || 0);
+      take.set(b.game_id, t);
+    }
+    let why = null;
+    for (const [id, t] of take) {
+      const src = left.get(id);
+      if (!src) { why = `it builds with molecules from game ${id.slice(0, 8)}, which isn't here or didn't check out.`; break; }
+      const over = MOLECULES.find(m => t[m.name] > src[m.name]);
+      if (over) { why = `it uses ${over.name.toLowerCase()} from game ${id.slice(0, 8)} that was already used by another game.`; break; }
+    }
+    if (why) { ledgerRejects.push({ r, why }); continue; }
+    for (const [id, t] of take) for (const m of MOLECULES) left.get(id)[m.name] -= t[m.name];
+    const mine = {};
+    for (const m of MOLECULES) mine[m.name] = (r.molecules[m.name] || 0) - ((r.used || {})[m.name] || 0);
+    for (const t of take.values()) for (const m of MOLECULES) mine[m.name] += t[m.name];
+    left.set(r.game_id, mine);
+    ok.push(r);
+  }
+  return ok;
 }
 
 function animateNumber(node, to, decimals = 0) {
@@ -677,6 +710,8 @@ function drawTable(g) {
     const made = el("td");
     MOLECULES.forEach(m => { const n = r.molecules[m.name]; if (n) made.append(el("span", "pill", `${n}× ${m.f}`)); });
     for (const [name, n] of Object.entries(r.blocks || {})) if (n) made.append(el("span", "pill", `${n}× ${name.toLowerCase()}`));
+    const brought = (r.brought || []).reduce((a, b) => a + Object.values(b.molecules).reduce((x, y) => x + y, 0), 0);
+    if (brought) made.append(el("span", "pill", `brought ${brought} molecule${brought === 1 ? "" : "s"}`));
     if (!made.childNodes.length) made.append(el("span", "pill", "atoms only"));
     const id = el("td", "mono", r.game_id.slice(0, 8));
     id.title = `${r.game_id}\nfile: ${r.file}\nrules: ${r.rules}\nworld: ${r.seed}`;
@@ -693,11 +728,17 @@ document.querySelectorAll("#gamesTable th").forEach(th => th.onclick = () => {
 function drawRejects() {
   const list = $("rejectList"); list.replaceChildren();
   const bad = results.filter(r => !r.valid && !r.unchecked);
-  const valid = results.filter(r => r.valid), kept = new Set(games());
+  const valid = results.filter(r => r.valid), kept = new Set(dedupe());
   const dupes = valid.filter(r => !kept.has(r));
   for (const r of bad) {
     const row = el("div", "reject");
     row.append(el("span", "x", "✕"), el("span", "f", r.file), el("span", "r", r.reason));
+    list.append(row);
+  }
+  games();   /* fills ledgerRejects */
+  for (const { r, why } of ledgerRejects) {
+    const row = el("div", "reject");
+    row.append(el("span", "x", "✕"), el("span", "f", r.file), el("span", "r", "Its replay checks out, but " + why));
     list.append(row);
   }
   for (const r of dupes) {
@@ -705,7 +746,7 @@ function drawRejects() {
     row.append(el("span", "x dup", "="), el("span", "f", r.file), el("span", "r", `an earlier save of game ${r.game_id.slice(0, 8)}; its furthest save is counted instead.`));
     list.append(row);
   }
-  $("rejectEmpty").classList.toggle("hidden", bad.length + dupes.length > 0);
+  $("rejectEmpty").classList.toggle("hidden", bad.length + dupes.length + ledgerRejects.length > 0);
 }
 
 hello();

@@ -10,7 +10,10 @@
  * Exit code 0 if every file is valid, 1 otherwise.
  *
  * For the website: count each game once, using `game_id`. The same game saved again
- * later (after more molecules) keeps the same id, so keep the upload that made most. */
+ * later (after more molecules) keeps the same id, so keep the upload that made most.
+ * A game may take molecules left over from earlier games ("brought", by their game_id).
+ * Check that no game's leftovers (brought + made - used) are taken more than once in
+ * total, and that every game something was taken from is itself there and valid. */
 
 #include "replay.h"
 
@@ -67,7 +70,23 @@ int main(int argc, char **argv)
             JsonString(BLOCKS[b].name);
             printf(":%d", r.blocks[b]);
         }
-        printf("}}\n");
+        printf("},\"used\":{");   /* molecules turned into blocks */
+        for (int m = 0; m < MOLECULE_COUNT; m++) {
+            printf("%s", m ? "," : "");
+            JsonString(MOLECULES[m].name);
+            printf(":%d", r.used[m]);
+        }
+        printf("},\"brought\":[");   /* molecules taken from earlier games: each may be spent only once */
+        for (int b = 0; b < r.broughtCount; b++) {
+            printf("%s{\"game_id\":\"%016llx\",\"molecules\":{", b ? "," : "", r.brought[b].gameId);
+            for (int m = 0; m < MOLECULE_COUNT; m++) {
+                printf("%s", m ? "," : "");
+                JsonString(MOLECULES[m].name);
+                printf(":%d", r.brought[b].molecules[m]);
+            }
+            printf("}}");
+        }
+        printf("]}\n");
     }
     return bad ? 1 : 0;
 }

@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/wait.h>
 
 /* This file is the client: it reads input, steps the simulation (sim.c),
    turns sim events into sparkles, sounds and messages, and draws everything.
@@ -45,6 +47,7 @@ static Rectangle PlayArea(int sw, int sh)
 
 static World world;   /* large; keep off the stack */
 static Sim sim;
+static bool bringAtStart;   /* a new game began: take saved molecules once it's under way */
 static unsigned worldSeed;
 
 /* Every game played on this computer (offline or hosting) is recorded, and saved to
@@ -137,6 +140,19 @@ static const char *RecipeText(int kind)
         int n = BLOCKS[kind].recipe[m];
         if (!n) continue;
         snprintf(buf + strlen(buf), sizeof buf - strlen(buf), "%s%d %s", buf[0] ? " + " : "", n, MOLECULES[m].formula);
+    }
+    return buf;
+}
+
+/* Shorter, for the build panel: "H2O+CO2" (a number only when it's more than one). */
+static const char *RecipeShort(int kind)
+{
+    static char buf[64];
+    buf[0] = 0;
+    for (int m = 0; m < MOLECULE_COUNT; m++) {
+        int n = BLOCKS[kind].recipe[m];
+        if (!n) continue;
+        snprintf(buf + strlen(buf), sizeof buf - strlen(buf), "%s%s%s", buf[0] ? "+" : "", n > 1 ? TextFormat("%d ", n) : "", MOLECULES[m].formula);
     }
     return buf;
 }
@@ -407,11 +423,94 @@ static void Notice(const char *text)
 }
 
 /* A .dewfog file dropped on the window: check it by playing it again, then keep it. */
+/* A file made with older rules: ask the checker kept for those rules (checkers/, next
+   to the game) to play it again. Run directly, not through a shell, so any file name is safe. */
+static bool VerifyWithKeptChecker(const char *path, const ReplayInfo *header)
+{
+    char checker[600];
+    snprintf(checker, sizeof checker, "%scheckers/dewfog-verify-%08x", GetApplicationDirectory(), header->rules);
+    if (!FileExists(checker)) return false;
+    int out[2];
+    if (pipe(out) != 0) return false;
+    pid_t pid = fork();
+    if (pid < 0) { close(out[0]); close(out[1]); return false; }
+    if (pid == 0) {
+        dup2(out[1], STDOUT_FILENO);
+        close(out[0]); close(out[1]);
+        execl(checker, checker, path, (char *)NULL);
+        _exit(127);
+    }
+    close(out[1]);
+    char buf[4096];
+    int n = 0, r;
+    while (n < (int)sizeof buf - 1 && (r = (int)read(out[0], buf + n, sizeof buf - 1 - n)) > 0) n += r;
+    buf[n] = 0;
+    close(out[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 && strstr(buf, "\"valid\":true") != NULL;
+}
+
+/* Take the molecules left over in saved games into this game, to build with. Each saved
+   game's leftovers (brought + made - used) can be taken only once, in total: what other
+   saves and this game already took is subtracted. Recorded, so the replay checks it. */
+static void BringSaved(Game *g)
+{
+    if (g->net == NET_CLIENT || sim.rec != &rec || !DirectoryExists(ExportDir())) return;
+    static ReplayInfo infos[256];
+    int n = 0;
+    FilePathList files = LoadDirectoryFilesEx(ExportDir(), ".dewfog", false);
+    for (unsigned i = 0; i < files.count && n < 256; i++) {
+        if (exportPath[0] && strcmp(files.paths[i], exportPath) == 0) continue;   /* this game itself */
+        ReplayInfo in;
+        if (!ReplayReadInfo(files.paths[i], &in)) continue;
+        int same = -1;
+        for (int k = 0; k < n; k++) if (infos[k].gameId == in.gameId) same = k;
+        if (same < 0) infos[n++] = in;
+        else if (in.streamLen > infos[same].streamLen) infos[same] = in;   /* keep the furthest save */
+    }
+    UnloadDirectoryFiles(files);
+
+    int total[MOLECULE_COUNT] = { 0 };
+    bool any = false;
+    for (int k = 0; k < n && rec.broughtCount < MAX_BRING; k++) {
+        int left[MOLECULE_COUNT];
+        ReplayLeftover(&infos[k], left);
+        for (int h = 0; h < n; h++)          /* what other saved games already took from it */
+            for (int b = 0; b < infos[h].broughtCount; b++)
+                if (h != k && infos[h].brought[b].gameId == infos[k].gameId)
+                    for (int m = 0; m < MOLECULE_COUNT; m++) left[m] -= infos[h].brought[b].molecules[m];
+        for (int b = 0; b < rec.broughtCount; b++)   /* and what this game already took */
+            if (rec.brought[b].gameId == infos[k].gameId)
+                for (int m = 0; m < MOLECULE_COUNT; m++) left[m] -= rec.brought[b].molecules[m];
+        bool some = false;
+        for (int m = 0; m < MOLECULE_COUNT; m++) { if (left[m] < 0) left[m] = 0; some |= left[m] > 0; }
+        if (!some) continue;
+        ReplayRecBring(&rec, infos[k].gameId, left);
+        SimBring(&sim, left);
+        for (int m = 0; m < MOLECULE_COUNT; m++) total[m] += left[m];
+        any = true;
+    }
+    if (!any) return;
+    char list[128] = "";
+    for (int m = 0; m < MOLECULE_COUNT; m++)
+        if (total[m]) snprintf(list + strlen(list), sizeof list - strlen(list), "%s%d %s", list[0] ? ", " : "", total[m], MOLECULES[m].formula);
+    ShowMessage(g, TextFormat("From your saved games you brought %s to build with!", list));
+    g->messageTimer = 6.0f;
+}
+
 static void ImportFile(const char *path)
 {
     if (!IsFileExtension(path, ".dewfog")) { Notice("Only .dewfog files can be imported."); return; }
     ReplayInfo info;
-    if (!ReplayVerifyFile(path, &info)) { Notice(TextFormat("That file didn't check out: %s", info.reason)); return; }
+    if (!ReplayVerifyFile(path, &info)) {
+        ReplayInfo header;   /* made with older rules? the checker kept for them can still play it */
+        if (!ReplayReadInfo(path, &header) || header.rules == DEWFOG_RULES || !VerifyWithKeptChecker(path, &header)) {
+            Notice(TextFormat("That file didn't check out: %s", info.reason));
+            return;
+        }
+        info = header;
+    }
 
     /* the same game already here? keep whichever got further */
     char target[512];
@@ -445,6 +544,7 @@ static void HandleDrops(Game *g)
     for (unsigned i = 0; i < files.count; i++) ImportFile(files.paths[i]);
     UnloadDroppedFiles(files);
     if (g->screen == SCREEN_PLAY) ShowMessage(g, notice);   /* the start screen shows it by itself */
+    if (g->pid[0] >= 0) BringSaved(g);   /* in a game already: its molecules are ready to build with now */
 }
 
 /* Turn what happened in the sim into effects, sounds and messages. */
@@ -654,7 +754,7 @@ static void CheckBuildIntro(Game *g)
 {
     if (g->seenBuildIntro || g->messageTimer > 0) return;
     for (int m = 0; m < MOLECULE_COUNT; m++) {
-        if (sim.made[m] - sim.used[m] <= 0) continue;
+        if (SimStock(&sim, m) <= 0) continue;
         g->seenBuildIntro = true;
         ShowMessage(g, HasPad(g, 0) ? "You have molecules to build with! Press B to choose a block and X to place it."
                                     : "You have molecules to build with! Press Q to choose a block and F to place it.");
@@ -950,14 +1050,14 @@ static void DrawBuildPanel(const Game *g, Rectangle area)
         DrawRectangle((int)x, (int)y + 1, 16, 16, BLOCKS[k].color);
         DrawRectangleLines((int)x, (int)y + 1, 16, 16, BLOCKS[k].dark);
         DrawText(BLOCKS[k].name, (int)x + 24, (int)y + 2, 14, sel ? MIST : ColorAlpha(MIST, 0.7f));
-        const char *right = sim.ready[k] > 0 ? TextFormat("%d ready", sim.ready[k]) : RecipeText(k);
+        const char *right = sim.ready[k] > 0 ? TextFormat("%d ready", sim.ready[k]) : RecipeShort(k);
         DrawText(right, (int)(area.x + area.width - 10 - MeasureText(right, 12)), (int)y + 4, 12,
                  sim.ready[k] > 0 ? MINT : ColorAlpha(MIST, 0.55f));
         y += 26;
     }
     char stock[96] = "";
     for (int m = 0; m < MOLECULE_COUNT; m++) {
-        int n = sim.made[m] - sim.used[m];
+        int n = SimStock(&sim, m);
         if (n > 0) snprintf(stock + strlen(stock), sizeof stock - strlen(stock), "%s%d %s", stock[0] ? "  " : "", n, MOLECULES[m].formula);
     }
     DrawText("Molecules in stock:", (int)x, (int)y + 1, 12, ColorAlpha(MIST, 0.6f));
@@ -1122,6 +1222,7 @@ static void StartMolecule(Game *g, int molecule)
 {
     if (g->pid[0] < 0) {
         for (int k = 0; k < g->players; k++) g->pid[k] = SimAddPlayer(&sim, g->character[k]);
+        bringAtStart = true;
         g->cam.target = Middle(g, NULL, NULL);
         g->cam.offset = (Vector2){ GetScreenWidth() / 2.0f, GetScreenHeight() / 2.0f };
     }
@@ -1129,6 +1230,7 @@ static void StartMolecule(Game *g, int molecule)
     g->screen = SCREEN_PLAY;
     g->wonTimer = 0;
     ShowMessage(g, TextFormat("Let's build %s!  Slime particles to collect their parts.", MOLECULES[molecule].name));
+    if (bringAtStart) { bringAtStart = false; BringSaved(g); }
 }
 
 static void DrawStarfield(int sw, int sh);

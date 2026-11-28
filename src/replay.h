@@ -31,6 +31,13 @@
 #endif
 
 #define REPLAY_MAX_BYTES (64 * 1024 * 1024)   /* about 100 hours of play */
+#define MAX_BRING 32   /* saved games one game can take molecules from */
+
+/* Molecules a game took from an earlier, saved game, to build with. */
+typedef struct {
+    unsigned long long gameId;     /* the game they came from */
+    int molecules[MOLECULE_COUNT];
+} Brought;
 
 typedef struct Replay {
     unsigned seed;
@@ -40,6 +47,8 @@ typedef struct Replay {
     bool full;               /* hit REPLAY_MAX_BYTES: stop recording */
     unsigned short lastDt;
     PackedInput last[MAX_PLAYERS];
+    Brought brought[MAX_BRING];   /* what this game took from saved games */
+    int broughtCount;
 } Replay;
 
 void ReplayBegin(Replay *r, unsigned seed);   /* start a new recording (frees any old one) */
@@ -49,6 +58,7 @@ void ReplayFree(Replay *r);
 void ReplayRecAdd(Replay *r, int slot, int character);
 void ReplayRecRemove(Replay *r, int slot);
 void ReplayRecStart(Replay *r, int molecule);
+void ReplayRecBring(Replay *r, unsigned long long gameId, const int molecules[MOLECULE_COUNT]);
 void ReplayRecStep(Replay *r, const Sim *s, const PackedInput in[MAX_PLAYERS], unsigned short dtq);
 
 /* Write the export file: the recording plus what `s` has made so far. */
@@ -66,7 +76,14 @@ typedef struct {
     int molecules[MOLECULE_COUNT];
     int atoms[ELEMENT_COUNT];
     int blocks[BLOCK_KINDS];  /* blocks still standing when it was saved */
+    int used[MOLECULE_COUNT];  /* molecules turned into blocks */
+    Brought brought[MAX_BRING];   /* molecules taken from saved games */
+    int broughtCount;
 } ReplayInfo;
+
+/* Molecules left over at the end of a game (brought + made - used): what later
+   games may take. Other games' `brought` lists say how much they already took. */
+void ReplayLeftover(const ReplayInfo *info, int out[MOLECULE_COUNT]);
 
 /* Read only the header: what the file claims (fast, not checked). */
 bool ReplayReadInfo(const char *path, ReplayInfo *out);

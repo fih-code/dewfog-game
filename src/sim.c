@@ -60,6 +60,13 @@ void SimStartMolecule(Sim *s, int molecule)
     if (s->rec) ReplayRecStart(s->rec, molecule);
 }
 
+void SimBring(Sim *s, const int molecules[MOLECULE_COUNT])
+{
+    for (int m = 0; m < MOLECULE_COUNT; m++) if (molecules[m] > 0) s->brought[m] += molecules[m];
+}
+
+int SimStock(const Sim *s, int m) { return s->brought[m] + s->made[m] - s->used[m]; }
+
 int SimCollectionCount(const Sim *s)
 {
     int n = 0;
@@ -387,7 +394,7 @@ static void Build(Sim *s, int i)
     if (s->ready[kind] == 0) {   /* make a new batch from molecules in stock */
         const BlockDef *b = &BLOCKS[kind];
         for (int m = 0; m < MOLECULE_COUNT; m++)
-            if (s->made[m] - s->used[m] < b->recipe[m]) { Emit(s, EV_CANT_BUILD, i, c, BUILD_NO_MOLECULES, kind, 0); return; }
+            if (SimStock(s, m) < b->recipe[m]) { Emit(s, EV_CANT_BUILD, i, c, BUILD_NO_MOLECULES, kind, 0); return; }
         for (int m = 0; m < MOLECULE_COUNT; m++) s->used[m] += b->recipe[m];
         s->ready[kind] += b->yield;
         batch = true;

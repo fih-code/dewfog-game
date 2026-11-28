@@ -156,6 +156,10 @@ a second. Notes for the website:
 
 - **Count each game once, by `game_id`.** The same game saved later has the same id, so keep only the upload
   that made the most. All players of an online game share one file, so it is counted once.
+- **Molecules may be spent only once.** A game can take leftover molecules from earlier games (`"brought"`,
+  by `game_id`, alongside `"used"`). Check that each game's leftovers (brought + made - used) are taken at
+  most once in total, and that every game something was taken from is there and valid. The stats page does
+  this, oldest game first, and lists a game that breaks the rule as rejected with the reason.
 - **Keep a checker for each `rules` fingerprint** that was ever released, so old files still check after the
   game is updated. The Makefile does this for you: every `dewfog-verify` it builds is also copied to
   `checkers/dewfog-verify-<rules>`, and the stats page picks the one that matches each file. Don't delete
@@ -255,6 +259,13 @@ Press F facing a block to pick it back up.
 
 Blocks and molecules are shared by the whole team. A new batch is made automatically when you place a block
 and none are ready. Using molecules never lowers how many you've *made*.
+
+**Molecules from saved games come along.** When a game starts, it takes the molecules left over in your
+saved games (the `exports` folder, including files you imported) into its stock. A file dropped onto the
+window during a game is checked and brought in straight away. Each saved game's leftovers can only be used
+once: what other games already took from it is subtracted. Every "bring" is part of the recording, so the
+replay checker starts from exactly that stock. Files made with older rules are imported using the checker
+kept for those rules in `checkers/`.
 
 **Particles can't get through a block**, but you and your slime can, so a closed ring of blocks is a shelter
 you can walk in and out of. Neutrinos pass through everything, as real ones do. Blocks can't go on top of a

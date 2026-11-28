@@ -11,6 +11,7 @@
  *   0x01 slot character     a player joined (slot is where SimAddPlayer put them)
  *   0x02 slot               a player left
  *   0x03 molecule           started building a molecule
+ *   0x04 id[8] n m[n x 4]   took molecules from saved game `id` (n = molecule kinds)
  *   0x80|T|mask ...         one step. Mask bit i: player i's input changed.
  *                           T = 0x40: the frame time changed by a little (1 signed byte follows)
  *                           T = 0x20: a new frame time follows (u16)
@@ -24,13 +25,13 @@
  * Anything that didn't change keeps its last value, so a quiet step is one byte and a
  * mouse-aiming step about four. */
 
-enum { OP_ADD = 0x01, OP_REMOVE = 0x02, OP_START = 0x03, OP_STEP = 0x80,
+enum { OP_ADD = 0x01, OP_REMOVE = 0x02, OP_START = 0x03, OP_BRING = 0x04, OP_STEP = 0x80,
        STEP_DT_SMALL = 0x40, STEP_DT_FULL = 0x20, STEP_SPARE = 0x10 };
 enum { CH_FLAGS = 0x07, CH_MOVE = 0x08, CH_AIM_SMALL = 0x10, CH_AIM_FULL = 0x20, CH_OBSERVE = 0x40, CH_EXT = 0x80 };
 enum { EXT_BUILD = 0x01, EXT_CYCLE = 0x02 };
 
 static const unsigned char MAGIC[8] = { 'D', 'E', 'W', 'F', 'O', 'G', 0x1a, 0x01 };
-#define FORMAT 2u   /* 2: also lists the blocks still standing */
+#define FORMAT 3u   /* 2: also lists the blocks still standing; 3: and molecules used and brought */
 #define ID_PREFIX 4096   /* the game id covers the start of the recording */
 
 static void Put(Replay *r, const void *data, int n)
@@ -74,6 +75,31 @@ void ReplayRecAdd(Replay *r, int slot, int character)
 
 void ReplayRecRemove(Replay *r, int slot) { Put8(r, OP_REMOVE); Put8(r, slot); }
 void ReplayRecStart(Replay *r, int molecule) { Put8(r, OP_START); Put8(r, molecule); }
+
+static void Put32(Replay *r, unsigned v) { for (int i = 0; i < 4; i++) Put8(r, (int)(v >> (8 * i)) & 0xff); }
+
+void ReplayRecBring(Replay *r, unsigned long long gameId, const int molecules[MOLECULE_COUNT])
+{
+    Put8(r, OP_BRING);
+    Put32(r, (unsigned)gameId);
+    Put32(r, (unsigned)(gameId >> 32));
+    Put8(r, MOLECULE_COUNT);
+    for (int m = 0; m < MOLECULE_COUNT; m++) Put32(r, (unsigned)molecules[m]);
+    if (r->broughtCount < MAX_BRING) {
+        Brought *b = &r->brought[r->broughtCount++];
+        b->gameId = gameId;
+        for (int m = 0; m < MOLECULE_COUNT; m++) b->molecules[m] = molecules[m];
+    }
+}
+
+void ReplayLeftover(const ReplayInfo *info, int out[MOLECULE_COUNT])
+{
+    for (int m = 0; m < MOLECULE_COUNT; m++) {
+        int n = info->molecules[m] - info->used[m];
+        for (int b = 0; b < info->broughtCount; b++) n += info->brought[b].molecules[m];
+        out[m] = n > 0 ? n : 0;
+    }
+}
 
 static bool SameInput(PackedInput a, PackedInput b)
 {
@@ -156,6 +182,14 @@ bool ReplaySave(const Replay *r, const Sim *s, const char *path)
     StandingBlocks(s->world, standing);
     fputc(BLOCK_KINDS, f);
     for (int i = 0; i < BLOCK_KINDS; i++) W32(f, (unsigned)standing[i]);
+    fputc(MOLECULE_COUNT, f);
+    for (int i = 0; i < MOLECULE_COUNT; i++) W32(f, (unsigned)s->used[i]);
+    fputc(r->broughtCount, f);
+    for (int b = 0; b < r->broughtCount; b++) {
+        W32(f, (unsigned)r->brought[b].gameId);
+        W32(f, (unsigned)(r->brought[b].gameId >> 32));
+        for (int i = 0; i < MOLECULE_COUNT; i++) W32(f, (unsigned)r->brought[b].molecules[i]);
+    }
     W32(f, (unsigned)r->len);
     if (r->len) fwrite(r->buf, 1, (size_t)r->len, f);
     bool ok = !ferror(f);
@@ -191,7 +225,9 @@ static bool Fail(ReplayInfo *out, const char *why)
 }
 
 /* Header and claims. Leaves `rd` at the start of the recording. */
-static bool ParseHeader(Rd *rd, ReplayInfo *out)
+/* Read the header. `anyFormat`: also accept older files (format 1 had no blocks, 2 had no
+   molecules used or brought; those count as none), for reading what saved games hold. */
+static bool ParseHeader(Rd *rd, ReplayInfo *out, bool anyFormat)
 {
     memset(out, 0, sizeof *out);
     if (rd->len < 8 || memcmp(rd->p, MAGIC, 8) != 0) return Fail(out, "This isn't a Dewfog export file.");
@@ -202,20 +238,34 @@ static bool ParseHeader(Rd *rd, ReplayInfo *out)
     unsigned lo = R32(rd), hi = R32(rd);
     out->created = (long long)(((unsigned long long)hi << 32) | lo);
     if (rd->bad) return Fail(out, "The file is cut short.");
-    if (format != FORMAT && out->rules != DEWFOG_RULES) {   /* the rules are the useful thing to report */
+    if (anyFormat && (format < 1 || format > FORMAT)) return Fail(out, "The file was made by a newer version of Dewfog.");
+    if (!anyFormat && format != FORMAT && out->rules != DEWFOG_RULES) {   /* the rules are the useful thing to report */
         snprintf(out->reason, sizeof out->reason,
                  "The file was made with different game rules (%08x; this checker has %08x).", out->rules, (unsigned)DEWFOG_RULES);
         out->valid = false;
         return false;
     }
-    if (format < FORMAT) return Fail(out, "The file was made by an older version of Dewfog.");
-    if (format != FORMAT) return Fail(out, "The file was made by a newer version of Dewfog.");
+    if (!anyFormat && format < FORMAT) return Fail(out, "The file was made by an older version of Dewfog.");
+    if (!anyFormat && format != FORMAT) return Fail(out, "The file was made by a newer version of Dewfog.");
     if (R8(rd) != MOLECULE_COUNT) return Fail(out, "The file lists a different set of molecules.");
     for (int i = 0; i < MOLECULE_COUNT; i++) out->molecules[i] = (int)R32(rd);
     if (R8(rd) != ELEMENT_COUNT) return Fail(out, "The file lists a different set of atoms.");
     for (int i = 0; i < ELEMENT_COUNT; i++) out->atoms[i] = (int)R32(rd);
-    if (R8(rd) != BLOCK_KINDS) return Fail(out, "The file lists a different set of blocks.");
-    for (int i = 0; i < BLOCK_KINDS; i++) out->blocks[i] = (int)R32(rd);
+    if (format >= 2) {
+        if (R8(rd) != BLOCK_KINDS) return Fail(out, "The file lists a different set of blocks.");
+        for (int i = 0; i < BLOCK_KINDS; i++) out->blocks[i] = (int)R32(rd);
+    }
+    if (format >= 3) {
+        if (R8(rd) != MOLECULE_COUNT) return Fail(out, "The file lists a different set of molecules.");
+        for (int i = 0; i < MOLECULE_COUNT; i++) out->used[i] = (int)R32(rd);
+        out->broughtCount = (int)R8(rd);
+        if (out->broughtCount > MAX_BRING) return Fail(out, "The file brings molecules from too many games.");
+        for (int b = 0; b < out->broughtCount; b++) {
+            unsigned lo = R32(rd), hi = R32(rd);
+            out->brought[b].gameId = ((unsigned long long)hi << 32) | lo;
+            for (int i = 0; i < MOLECULE_COUNT; i++) out->brought[b].molecules[i] = (int)R32(rd);
+        }
+    }
     unsigned streamLen = R32(rd);
     if (rd->bad) return Fail(out, "The file is cut short.");
     if (streamLen > REPLAY_MAX_BYTES || streamLen != (unsigned)(rd->len - rd->pos))
@@ -252,7 +302,7 @@ bool ReplayReadInfo(const char *path, ReplayInfo *out)
     unsigned char *b = ReadAll(path, &len);
     if (!b) { memset(out, 0, sizeof *out); return Fail(out, "Couldn't read the file."); }
     Rd rd = { b, len, 0, false };
-    bool ok = ParseHeader(&rd, out);
+    bool ok = ParseHeader(&rd, out, true);
     free(b);
     return ok;
 }
@@ -265,7 +315,7 @@ static Sim vSim;
 bool ReplayVerifyMemory(const unsigned char *data, int len, ReplayInfo *out)
 {
     Rd rd = { data, len, 0, false };
-    if (!ParseHeader(&rd, out)) return false;
+    if (!ParseHeader(&rd, out, false)) return false;
     if (out->rules != DEWFOG_RULES) {
         snprintf(out->reason, sizeof out->reason,
                  "The file was made with different game rules (%08x; this checker has %08x).", out->rules, (unsigned)DEWFOG_RULES);
@@ -276,6 +326,12 @@ bool ReplayVerifyMemory(const unsigned char *data, int len, ReplayInfo *out)
     memcpy(claimedMol, out->molecules, sizeof claimedMol);
     memcpy(claimedAtoms, out->atoms, sizeof claimedAtoms);
     memcpy(claimedBlocks, out->blocks, sizeof claimedBlocks);
+    int claimedUsed[MOLECULE_COUNT];
+    memcpy(claimedUsed, out->used, sizeof claimedUsed);
+    static Brought claimedBrought[MAX_BRING];
+    int claimedBroughtCount = out->broughtCount;
+    memcpy(claimedBrought, out->brought, sizeof claimedBrought);
+    out->broughtCount = 0;
 
     WorldGenerate(&vWorld, out->seed);
     SimInit(&vSim, &vWorld);
@@ -304,6 +360,19 @@ bool ReplayVerifyMemory(const unsigned char *data, int len, ReplayInfo *out)
             unsigned m = R8(&rd);
             if (rd.bad || m >= MOLECULE_COUNT) return Fail(out, "The recording is broken (molecule).");
             SimStartMolecule(s, (int)m);
+        } else if (op == OP_BRING) {   /* molecules taken from a saved game */
+            unsigned lo = R32(&rd);
+            unsigned hi = R32(&rd);
+            if (R8(&rd) != MOLECULE_COUNT || out->broughtCount >= MAX_BRING) return Fail(out, "The recording is broken (bring).");
+            Brought *b = &out->brought[out->broughtCount++];
+            b->gameId = ((unsigned long long)hi << 32) | lo;
+            for (int m = 0; m < MOLECULE_COUNT; m++) {
+                unsigned v = R32(&rd);
+                if (v > 1000000u) return Fail(out, "The recording is broken (bring).");
+                b->molecules[m] = (int)v;
+            }
+            if (rd.bad) return Fail(out, "The recording is cut short.");
+            SimBring(s, b->molecules);
         } else if (op & OP_STEP) {
             if ((op & STEP_SPARE) || ((op & STEP_DT_SMALL) && (op & STEP_DT_FULL)))
                 return Fail(out, "The recording is broken (step).");
@@ -348,6 +417,10 @@ bool ReplayVerifyMemory(const unsigned char *data, int len, ReplayInfo *out)
     StandingBlocks(s->world, out->blocks);
     if (memcmp(claimedBlocks, out->blocks, sizeof claimedBlocks) != 0)
         return Fail(out, "The file claims different buildings than its game really built.");
+    for (int m = 0; m < MOLECULE_COUNT; m++) out->used[m] = s->used[m];
+    if (memcmp(claimedUsed, out->used, sizeof claimedUsed) != 0 || claimedBroughtCount != out->broughtCount ||
+        memcmp(claimedBrought, out->brought, sizeof(Brought) * (size_t)out->broughtCount) != 0)
+        return Fail(out, "The file claims different molecules used or brought than its game really had.");
     out->valid = true;
     return true;
 }

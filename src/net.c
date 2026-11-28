@@ -139,7 +139,7 @@ typedef struct {
     SimPlayer players[MAX_PLAYERS];
     Lab lab;
     bool building;
-    int quarks, made[MOLECULE_COUNT], used[MOLECULE_COUNT], ready[BLOCK_KINDS], zapped, beaconsLit;
+    int quarks, made[MOLECULE_COUNT], used[MOLECULE_COUNT], brought[MOLECULE_COUNT], ready[BLOCK_KINDS], zapped, beaconsLit;
     Vector2 spawn;
     unsigned shrinesFound;   /* bit per beacon */
     unsigned eyesGone;       /* bit per observer eye that is growing back */
@@ -330,6 +330,7 @@ void NetHostSend(const Sim *s, const NetView *view, float dt)
     memcpy(h.players, s->players, sizeof h.players);
     memcpy(h.made, s->made, sizeof h.made);
     memcpy(h.used, s->used, sizeof h.used);
+    memcpy(h.brought, s->brought, sizeof h.brought);
     memcpy(h.ready, s->ready, sizeof h.ready);
     for (int i = 0; i < s->world->shrineCount; i++) if (s->world->shrines[i].found) h.shrinesFound |= 1u << i;
     for (int i = 0; i < s->world->eyeCount; i++) if (s->world->eyes[i].regrow > 0) h.eyesGone |= 1u << i;
@@ -531,6 +532,7 @@ static void ApplySnapshot(Sim *s, const unsigned char *data, int len)
     s->quarks = h.quarks;
     memcpy(s->made, h.made, sizeof s->made);
     memcpy(s->used, h.used, sizeof s->used);
+    memcpy(s->brought, h.brought, sizeof s->brought);
     memcpy(s->ready, h.ready, sizeof s->ready);
     s->zapped = h.zapped;
     s->beaconsLit = h.beaconsLit;
