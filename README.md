@@ -176,7 +176,7 @@ built, the particles that went into them, games per day, a table of games, and r
 reason. Each game is counted once, by `game_id`, using its furthest save. The website can reuse
 `web/index.html`: only the `/api/verify` call needs a server.
 
-**How close we are to Earth.** All verified molecules go into one shared planet with five layers, each
+**How close we are to Earth.** All verified molecules and built blocks go into one shared planet with six layers, each
 fed by one molecule or by built blocks:
 
 | Layer | Molecule | Target | On the planet |
