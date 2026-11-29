@@ -10,6 +10,7 @@
 #include "net.h"
 #include "replay.h"
 #include "space.h"
+#include "ghost.h"
 #include <stdio.h>
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -1381,10 +1382,10 @@ static void DrawFinale(Game *g, int sw, int sh)
     DrawCircleV(c, 70 + 20 * (nh - 1), ColorAlpha(MINT, 0.08f + 0.04f * sinf(t * 3)));
     float scale = nh == 1 ? 5 : nh == 2 ? 4 : 3;
     for (int k = 0; k < nh; k++) {
-        Texture2D hero = CharacterTexture(heroes[k]);
-        float bob = roundf(fabsf(sinf(t * 4 + k * 1.5f)) * 8);
-        float x = c.x + (k - (nh - 1) / 2.0f) * hero.width * scale * 1.2f;
-        DrawTextureEx(hero, (Vector2){ x - hero.width * scale / 2, c.y - hero.height * scale / 2 - bob }, 0, scale, WHITE);
+        float bob = sinf(t * 3 + k * 1.5f) * 8;
+        float x = c.x + (k - (nh - 1) / 2.0f) * 20 * scale * 1.2f;
+        GhostDraw(heroes[k], (Vector2){ x, c.y - scale * 3 + bob }, scale * 6.5f, (Vector2){ 0.2f, 0.3f },
+                  (Vector2){ -0.45f, 0.9f }, t + k, WHITE, 1.0f);
     }
 
     const char *st = TextFormat("Zapped %d particles   Lit %d beacons   Explored %.1f%%",
@@ -1462,11 +1463,11 @@ static void UpdateDrawMode(Game *g, int sw, int sh)
         int heroes = i == 0 ? 1 : i == 1 ? 2 : 3;
         float scale = i == 2 ? 4 : 5;
         for (int k = 0; k < heroes; k++) {
-            Texture2D tex = CharacterTexture(i == 2 ? k + 2 : k);
-            float bob = on ? roundf(fabsf(sinf(t * 5 + k * 1.5f)) * 5) : 0;
-            float spread = tex.width * scale * (i == 2 ? 1.1f : 1.2f);
+            float bob = on ? sinf(t * 4 + k * 1.5f) * 5 : 0;
+            float spread = 20 * scale * (i == 2 ? 1.1f : 1.2f);
             float cx = card.x + cardW / 2.0f + (k - (heroes - 1) / 2.0f) * spread;
-            DrawTextureEx(tex, (Vector2){ cx - tex.width * scale / 2, card.y + 30 + (i == 2 ? 12 : 0) - bob }, 0, scale, WHITE);
+            GhostDraw(i == 2 ? k + 2 : k, (Vector2){ cx, card.y + 30 + (i == 2 ? 12 : 0) + scale * 9 - bob }, scale * 5.5f,
+                      (Vector2){ 0.2f, 0.3f }, (Vector2){ -0.4f, 0.9f }, t + k, WHITE, on ? 1.0f : 0.8f);
         }
         if (i == 2) {   /* little signal waves above the online heroes */
             Vector2 c = { card.x + cardW / 2.0f, card.y + 40 };
@@ -1723,10 +1724,11 @@ static void UpdateDrawSelect(Game *g, int sw, int sh)
         if (count == 2)   /* both on the same card: second outline in player 1's colour */
             DrawRectangleRoundedLinesEx((Rectangle){ card.x - 5, card.y - 5, card.width + 10, card.height + 10 }, 0.08f, 6, 3, PLAYER_COLOR[0]);
 
-        Texture2D tex = CharacterTexture(i);
         bool locked = sel && g->picked[who];
-        float bob = sel && !locked ? roundf(sinf((float)GetTime() * 5.0f) * 4.0f) : 0.0f;
-        DrawTextureEx(tex, (Vector2){ card.x + 15, card.y + 12 + bob }, 0, (float)scale, WHITE);
+        float now = (float)GetTime();
+        float bob = sel && !locked ? sinf(now * 4.0f) * 4.0f : 0.0f;
+        GhostDraw(i, (Vector2){ card.x + cardW / 2.0f, card.y + 58 + bob }, 30, (Vector2){ 0.15f, 0.3f },
+                  (Vector2){ -0.4f, 0.9f }, sel ? now + i : 1.0f + i * 0.5f, WHITE, sel ? 1.0f : 0.85f);
         const char *name = CHARACTERS[i].name;
         DrawText(name, (int)(card.x + (cardW - MeasureText(name, 20)) / 2), (int)(card.y + cardH - 36), 20, MIST);
 
@@ -1995,7 +1997,7 @@ int main(void)
             DrawBlocks(g.cam, sw, sh);
             DrawLinks();
             for (int i = 0; i < MAX_ENEMIES; i++) EntityDraw(&sim.enemies[i]);
-            for (int i = 0; i < MAX_PLAYERS; i++) if (sim.players[i].active) EntityDraw(&sim.players[i].e);
+            for (int i = 0; i < MAX_PLAYERS; i++) if (sim.players[i].active) GhostDrawPlayer(i, &sim.players[i].e);
             DrawBuildHints(&g);
             DrawPlayerTags(&g);
             DrawShots();

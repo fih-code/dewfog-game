@@ -12,8 +12,8 @@ The colour scheme (near-black teal, mint glow, pale mist, a touch of magenta) is
     make clean
 
 raylib is vendored as a prebuilt static library in `vendor/raylib`, so no system packages are needed.
-Building also needs `python3` with Pillow: `set2.py` generates the character sprites (`build/gen/sprites2.h`).
-Enemy sprites come from `particles.py` the same way. Edit the pixel art in either script and `make` regenerates it.
+Building also needs `python3` with Pillow: `particles.py` generates the particle sprites. Edit the pixel art in the script and `make` regenerates it.
+The players are glowing ghosts drawn with shapes in `src/ghost.c`, so they need no sprite files. (`set2.py` still builds the old character sprites, which nothing draws any more.)
 
 The background music is `intro_tune.mp3`, streamed on a loop. It is loaded from the same folder as `./game`; if it is missing the game simply runs silently.
 
@@ -357,7 +357,8 @@ Everyone:
   moves its own player immediately (prediction, using the same `SimPredictMove` the host uses), then
   replays any inputs the host hasn't used yet on top of each snapshot and smooths out small differences.
 - `src/world.c`: procedural asteroid (noise), tiles (void, nebula, stardust, regolith, crystal, meteor), collision, fog of war, minimap, beacons
-- `src/characters.c`: playable characters, their stats and sprite textures
+- `src/characters.c`: playable characters and their stats
+- `src/ghost.c`: how the players look: glowing ghosts with big eyes, little arms and a wispy tail that streams behind them, each with its own colour and something to wear (drawing only, not part of the rules)
 - `src/particles.c`: particle enemy types, stats and sprite textures
 - `src/slime.c`: slime colours and which particles each one is good at (part of the rules)
 - `src/build.c`: the blocks you can build and their recipes (part of the rules)
