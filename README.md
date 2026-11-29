@@ -290,6 +290,23 @@ Particle stats are in `src/particles.c`. Atoms and molecules are in `src/chemist
 
 ## Controls
 
+The keys below are the usual ones. To change them, press **C** (or click **Controls**) on the "How many players?"
+screen. There are three sets: one player alone, and Player 1 and Player 2 when two share the keyboard.
+
+- **Changing a key:** click a box (or move there with the arrows and press Enter), then press the new key.
+  Each action can have up to three keys.
+- **Clearing a box:** press Delete. Every action always keeps at least one key.
+- **Usual keys:** puts the set you're looking at back to normal.
+- **Clashes:** if the new key already does something else in the same game (the same set, or the other player's
+  set when two share the keyboard), the two actions swap keys, and the screen says what changed.
+- **Kept keys:** Esc, Backspace, Delete, F11, M (map) and N (music) can't be used.
+- **Key names:** follow your keyboard layout. On a Swedish keyboard, Player 2's usual "place block" key shows as `-`.
+- **Saving:** settings go in `keys.cfg` next to the game. Delete that file to get the usual keys back.
+  Your keys are only on this computer and don't change the game rules.
+
+The zap key also brings you back after too many bumps (R works too for the one player and Player 1).
+The mouse belongs to the one player, or Player 1.
+
 One player:
 
 | Key | Action |
@@ -301,7 +318,7 @@ One player:
 | E / K / right-click | Observe: freeze the particles around you |
 | Q / Tab | Choose a kind of block |
 | F / L | Place a block in front of you (or pick one up) |
-| R | Try again after too many bumps |
+| R or Space | Try again after too many bumps |
 
 Two players on one keyboard:
 
@@ -312,7 +329,7 @@ Two players on one keyboard:
 | Shoot slime | Hold Space (or hold left mouse to aim) | Hold Enter (or Right Ctrl / Numpad 0) |
 | Observe | E (or right-click) | Right Shift (or Numpad 1) |
 | Choose / place a block | Q / F | . / / (or Numpad 3 / Numpad 2) |
-| Come back after a bonk | Space or R | Enter |
+| Come back after a bonk | Space or R | Enter (any zap key) |
 
 The camera zooms out to keep you both on screen, and you can't wander further apart than fits.
 If one of you gets bumped out, you come back right next to the other.
@@ -359,6 +376,7 @@ Everyone:
 - `src/world.c`: procedural asteroid (noise), tiles (void, nebula, stardust, regolith, crystal, meteor), collision, fog of war, minimap, beacons
 - `src/characters.c`: playable characters and their stats
 - `src/ghost.c`: how the players look: glowing ghosts with big eyes, little arms and a wispy tail that streams behind them, each with its own colour and something to wear (drawing only, not part of the rules)
+- `src/keymap.c`: which keys do what for one player, Player 1 and Player 2, changed on the Controls screen and saved in `keys.cfg` (this computer only, not part of the rules)
 - `src/particles.c`: particle enemy types, stats and sprite textures
 - `src/slime.c`: slime colours and which particles each one is good at (part of the rules)
 - `src/build.c`: the blocks you can build and their recipes (part of the rules)

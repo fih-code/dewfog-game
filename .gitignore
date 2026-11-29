@@ -12,3 +12,6 @@ __pycache__/
 
 # Kept on purpose: checkers/ holds one dewfog-verify per rules version, so old
 # exports can still be checked after the rules change. Don't ignore it.
+
+# Your own key settings from the Controls screen
+keys.cfg

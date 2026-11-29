@@ -11,6 +11,7 @@
 #include "replay.h"
 #include "space.h"
 #include "ghost.h"
+#include "keymap.h"
 #include <stdio.h>
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -61,32 +62,9 @@ static float noticeTimer;
 
 enum { NET_OFF, NET_HOST, NET_CLIENT };
 
-typedef enum { SCREEN_MODE, SCREEN_ONLINE, SCREEN_SELECT, SCREEN_CONNECTING, SCREEN_MOLECULE, SCREEN_PLAY, SCREEN_LOST } Screen;
+typedef enum { SCREEN_MODE, SCREEN_ONLINE, SCREEN_SELECT, SCREEN_CONNECTING, SCREEN_MOLECULE, SCREEN_PLAY, SCREEN_LOST, SCREEN_CONTROLS } Screen;
 
-/* Keys for one player while playing. */
-typedef struct {
-    int up[2], down[2], left[2], right[2];
-    int shoot[4];
-    int back[2];          /* come back after being bumped out (pressed) */
-    int observe[2];       /* observe: freeze the particles around you (pressed) */
-    int build[2];         /* place a block in front of you, or pick it up (pressed) */
-    int cycle[2];         /* choose the next kind of block (pressed) */
-    bool mouse;           /* hold the left mouse button to aim, right-click to observe */
-    const char *backName; /* shown in the "come back" message */
-} Keys;
-
-/* Solo: both key sets work for the one player. */
-static const Keys KEYS_SOLO = {
-    { KEY_W, KEY_UP }, { KEY_S, KEY_DOWN }, { KEY_A, KEY_LEFT }, { KEY_D, KEY_RIGHT },
-    { KEY_SPACE, KEY_J, -1, -1 }, { KEY_R, -1 }, { KEY_E, KEY_K }, { KEY_F, KEY_L }, { KEY_Q, KEY_TAB }, true, "R",
-};
-static const Keys KEYS_DUO[LOCAL_MAX] = {
-    { { KEY_W, -1 }, { KEY_S, -1 }, { KEY_A, -1 }, { KEY_D, -1 },
-      { KEY_SPACE, -1, -1, -1 }, { KEY_SPACE, KEY_R }, { KEY_E, -1 }, { KEY_F, -1 }, { KEY_Q, -1 }, true, "Space" },
-    { { KEY_UP, -1 }, { KEY_DOWN, -1 }, { KEY_LEFT, -1 }, { KEY_RIGHT, -1 },
-      { KEY_ENTER, KEY_RIGHT_CONTROL, KEY_KP_0, KEY_KP_ENTER }, { KEY_ENTER, KEY_KP_ENTER },
-      { KEY_RIGHT_SHIFT, KEY_KP_1 }, { KEY_SLASH, KEY_KP_2 }, { KEY_PERIOD, KEY_KP_3 }, false, "Enter" },
-};
+/* Which keys each player uses are in keymap.c, changed on the Controls screen. */
 
 /* Everything that is only about this computer's screen, not the shared game. */
 typedef struct {
@@ -168,7 +146,8 @@ static bool IsLocal(const Game *g, int id)
     return false;
 }
 
-static const Keys *KeysFor(const Game *g, int k) { return g->players == 1 ? &KEYS_SOLO : &KEYS_DUO[k]; }
+/* Whose keys local player k uses: one player alone has their own set. */
+static KeyLayout LayoutFor(const Game *g, int k) { return g->players == 1 ? LAYOUT_SOLO : k == 0 ? LAYOUT_P1 : LAYOUT_P2; }
 
 /* Which local player (0/1) owns sim player `id`, or -1. */
 static int LocalOf(const Game *g, int id)
@@ -186,17 +165,6 @@ static const char *Who(const Game *g, int k)
 
 static bool Won(void) { return sim.lab.done; }
 
-static bool AnyDown(const int *keys, int n)
-{
-    for (int i = 0; i < n; i++) if (keys[i] >= 0 && IsKeyDown(keys[i])) return true;
-    return false;
-}
-
-static bool AnyPressed(const int *keys, int n)
-{
-    for (int i = 0; i < n; i++) if (keys[i] >= 0 && IsKeyPressed(keys[i])) return true;
-    return false;
-}
 
 /* ---------- gamepads ----------
    Playing alone, any gamepad controls you. With two players, gamepad 1 is
@@ -308,27 +276,29 @@ static Vector2 Middle(const Game *g, float *spanX, float *spanY)
 
 static PlayerInput ReadInput(const Game *g, int k, int sw, int sh)
 {
-    const Keys *ks = KeysFor(g, k);
+    KeyLayout l = LayoutFor(g, k);
+    bool mouse = k == 0;   /* the mouse belongs to player 1 (or the one player) */
     const Entity *me = Pl(g, k);
     PlayerInput in = { 0 };
-    if (AnyDown(ks->up, 2))    in.move.y -= 1;
-    if (AnyDown(ks->down, 2))  in.move.y += 1;
-    if (AnyDown(ks->left, 2))  in.move.x -= 1;
-    if (AnyDown(ks->right, 2)) in.move.x += 1;
+    if (KeymapDown(l, ACT_UP))    in.move.y -= 1;
+    if (KeymapDown(l, ACT_DOWN))  in.move.y += 1;
+    if (KeymapDown(l, ACT_LEFT))  in.move.x -= 1;
+    if (KeymapDown(l, ACT_RIGHT)) in.move.x += 1;
     if (Vector2Length(in.move) > 0) in.move = Vector2Normalize(in.move);
 
-    /* hold the shoot key to slime where you face, or hold the mouse button to aim */
-    in.shoot = AnyDown(ks->shoot, 4);
-    if (ks->mouse && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+    /* hold the zap key to slime where you face, or hold the mouse button to aim */
+    in.shoot = KeymapDown(l, ACT_ZAP);
+    if (mouse && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
         Vector2 m = GetScreenToWorld2D(GetMousePosition(), g->cam);
         Vector2 d = Vector2Subtract(m, me->pos);
         if (Vector2Length(d) > 1) in.aim = Vector2Normalize(d);
         in.shoot = true;
     }
-    in.respawn = AnyPressed(ks->back, 2);
-    in.observe = AnyPressed(ks->observe, 2) || (ks->mouse && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT));
-    in.build = AnyPressed(ks->build, 2);
-    in.cycle = AnyPressed(ks->cycle, 2);
+    /* come back after a bump-out: the zap key, or R for player 1 */
+    in.respawn = KeymapPressed(l, ACT_ZAP) || (k == 0 && IsKeyPressed(KEY_R));
+    in.observe = KeymapPressed(l, ACT_OBSERVE) || (mouse && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT));
+    in.build = KeymapPressed(l, ACT_BUILD);
+    in.cycle = KeymapPressed(l, ACT_CYCLE);
     PadInput(g, k, &in);
 
     /* Two players share one screen: don't let them walk further apart than fits. */
@@ -623,8 +593,10 @@ static void HandleEvents(Game *g)
             FxPopup((Vector2){ ev->pos.x, ev->pos.y - 20 }, OBSERVE_COL, "+1 observation");
             if (IsLocal(g, ev->player) && !g->seenEye) {
                 g->seenEye = true;
-                ShowMessage(g, HasPad(g, 0) ? "An observer eye! Press Y when particles chase you, to freeze them all."
-                                            : "An observer eye! Press E when particles chase you, to freeze them all.");
+                int k = LocalOf(g, ev->player);
+                ShowMessage(g, HasPad(g, k) ? "An observer eye! Press Y when particles chase you, to freeze them all."
+                                            : TextFormat("An observer eye! Press %s when particles chase you, to freeze them all.",
+                                                         KeymapFirst(LayoutFor(g, k), ACT_OBSERVE)));
                 g->messageTimer = 5.0f;
             }
             break;
@@ -743,11 +715,11 @@ static void HandleEvents(Game *g)
             int k = LocalOf(g, ev->player);
             if (k < 0) break;
             if (g->players == 1)
-                ShowMessage(g, HasPad(g, 0) ? "Bonk! Too many bumps.  Press R or A to try again."
-                                            : "Bonk! Too many bumps.  Press R to try again.");
+                ShowMessage(g, TextFormat("Bonk! Too many bumps.  Press %s%s to try again.",
+                                          KeymapFirst(LAYOUT_SOLO, ACT_ZAP), HasPad(g, 0) ? " or A" : ""));
             else
                 ShowMessage(g, TextFormat("Bonk! %s needs a rest.  Press %s%s to come back.", Who(g, k),
-                                          KeysFor(g, k)->backName, HasPad(g, k) ? " or A" : ""));
+                                          KeymapFirst(LayoutFor(g, k), ACT_ZAP), HasPad(g, k) ? " or A" : ""));
         } break;
         }
     }
@@ -762,7 +734,8 @@ static void CheckBuildIntro(Game *g)
         if (SimStock(&sim, m) <= 0) continue;
         g->seenBuildIntro = true;
         ShowMessage(g, HasPad(g, 0) ? "You have molecules to build with! Press B to choose a block and X to place it."
-                                    : "You have molecules to build with! Press Q to choose a block and F to place it.");
+                                    : TextFormat("You have molecules to build with! Press %s to choose a block and %s to place it.",
+                                                 KeymapFirst(LayoutFor(g, 0), ACT_CYCLE), KeymapFirst(LayoutFor(g, 0), ACT_BUILD)));
         g->messageTimer = 6.0f;
         ShowBuildHint(g, g->pid[0]);
         return;
@@ -1164,6 +1137,16 @@ static void DrawHearts(const Game *g, int k, int y)
         DrawEyeIcon((Vector2){ (float)ex + i * 26, (float)y + 9 }, 10, i < p->observes ? 1.0f : 0.0f, (Color){ 200, 90, 190, 255 }, 0);
 }
 
+/* One player's keys, in short, for the help line: "WASD, Space, E observe, Q/F build". */
+static const char *DuoHelp(KeyLayout l)
+{
+    static char buf[2][128];
+    char *b = buf[l == LAYOUT_P2];
+    snprintf(b, sizeof buf[0], "%s, %s, %s observe, %s/%s build", KeymapMoveName(l), KeymapFirst(l, ACT_ZAP),
+             KeymapFirst(l, ACT_OBSERVE), KeymapFirst(l, ACT_CYCLE), KeymapFirst(l, ACT_BUILD));
+    return b;
+}
+
 static void DrawHud(Game *g, int sw, int sh)
 {
     for (int k = 0; k < g->players; k++) DrawHearts(g, k, 16 + k * 26);
@@ -1216,10 +1199,12 @@ static void DrawHud(Game *g, int sw, int sh)
     }
     const char *help = g->players == 1
         ? (HasPad(g, 0) ? "Stick move   A: slime   Y: observe   B/X: choose/place block   M map   N music"
-                        : "WASD move   Space/Click: slime   E/Right-click: observe   Q/F: choose/place block   M map   N music")
+                        : TextFormat("%s move   %s/Click: slime   %s/Right-click: observe   %s/%s: choose/place block   M map   N music",
+                                     KeymapMoveName(LAYOUT_SOLO), KeymapFirst(LAYOUT_SOLO, ACT_ZAP),
+                                     KeymapFirst(LAYOUT_SOLO, ACT_OBSERVE), KeymapFirst(LAYOUT_SOLO, ACT_CYCLE),
+                                     KeymapFirst(LAYOUT_SOLO, ACT_BUILD)))
         : TextFormat("P1: %s      P2: %s      M map   N music   F11 fullscreen",
-                     HasPad(g, 0) ? "Gamepad 1" : "WASD, Space, E observe, Q/F build",
-                     HasPad(g, 1) ? "Gamepad 2" : "Arrows, Enter, R-Shift observe, ./ build");
+                     HasPad(g, 0) ? "Gamepad 1" : DuoHelp(LAYOUT_P1), HasPad(g, 1) ? "Gamepad 2" : DuoHelp(LAYOUT_P2));
     DrawText(help, 16, sh - 28, 18, ColorAlpha(MINT, 0.6f));
 }
 
@@ -1482,7 +1467,9 @@ static void UpdateDrawMode(Game *g, int sw, int sh)
     }
 
     if (*sel == 1) {
-        const char *l = "Share the keyboard:  Player 1 uses WASD + Space,  Player 2 uses the Arrows + Enter.";
+        const char *l = TextFormat("Share the keyboard:  Player 1 uses %s + %s,  Player 2 uses %s + %s.",
+                                   KeymapMoveName(LAYOUT_P1), KeymapFirst(LAYOUT_P1, ACT_ZAP),
+                                   KeymapMoveName(LAYOUT_P2), KeymapFirst(LAYOUT_P2, ACT_ZAP));
         DrawText(l, (sw - MeasureText(l, 20)) / 2, y0 + cardH + 30, 20, ColorAlpha(MIST, 0.85f));
         const char *l2 = "Or plug in gamepads:  gamepad 1 is Player 1,  gamepad 2 is Player 2.";
         DrawText(l2, (sw - MeasureText(l2, 20)) / 2, y0 + cardH + 58, 20, ColorAlpha(MIST, 0.65f));
@@ -1500,14 +1487,24 @@ static void UpdateDrawMode(Game *g, int sw, int sh)
     DrawText(drop, (sw - MeasureText(drop, 18)) / 2, sh - 80, 18,
              noticeTimer > 0 ? MINT : ColorAlpha(MIST, 0.4f));
 
+    /* the Controls button: change which keys do what */
+    Rectangle cb = { sw / 2.0f - 110, (float)(y0 + cardH + 88), 220, 40 };
+    bool overC = CheckCollisionPointRec(mouse, cb);
+    DrawRectangleRounded(cb, 0.4f, 8, overC ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 230 });
+    DrawRectangleRoundedLinesEx(cb, 0.4f, 8, overC ? 2 : 1, ColorAlpha(MINT, overC ? 0.9f : 0.4f));
+    const char *cl = "Controls  (C)";
+    DrawText(cl, (int)(cb.x + (cb.width - MeasureText(cl, 20)) / 2), (int)cb.y + 10, 20, overC ? MINT : MIST);
+    bool controls = IsKeyPressed(KEY_C) || (overC && IsMouseButtonPressed(MOUSE_BUTTON_LEFT));
+
     int padCount = 0;
     for (int i = 0; i < MAX_PADS; i++) padCount += pads[i].on;
-    const char *hint = padCount == 0 ? "Left/Right to choose    Enter or click to pick    N music"
-                     : TextFormat("Left/Right to choose    Enter, A or click to pick    N music      %d gamepad%s connected",
+    const char *hint = padCount == 0 ? "Left/Right to choose    Enter or click to pick    C controls    N music"
+                     : TextFormat("Left/Right to choose    Enter, A or click to pick    C controls    N music      %d gamepad%s connected",
                                   padCount, padCount == 1 ? "" : "s");
     DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
     EndDrawing();
 
+    if (controls) { g->screen = SCREEN_CONTROLS; return; }
     if (start) {
         g->players = *sel == 1 ? 2 : 1;
         g->picked[0] = g->picked[1] = false;
@@ -1677,21 +1674,18 @@ static void DrawCharacterInfo(const CharacterDef *c, int x, int y, bool twoColum
 static void UpdateDrawSelect(Game *g, int sw, int sh)
 {
     const bool duo = g->players == 2;
-    /* solo: either key set moves the one cursor; duo: WASD+Space for P1, arrows+Enter for P2 */
-    static const int LEFT[2][2]  = { { KEY_A, KEY_LEFT },   { KEY_LEFT, -1 } };
-    static const int RIGHT[2][2] = { { KEY_D, KEY_RIGHT },  { KEY_RIGHT, -1 } };
-    static const int PICK[2][2]  = { { KEY_SPACE, KEY_ENTER }, { KEY_ENTER, KEY_KP_ENTER } };
-    static const int LEFT_DUO0[2]  = { KEY_A, -1 }, RIGHT_DUO0[2] = { KEY_D, -1 }, PICK_DUO0[2] = { KEY_SPACE, -1 };
-
+    /* each player moves their cursor with their own left/right keys and picks with zap
+       (one player alone can also use the arrows and Enter) */
     for (int k = 0; k < g->players; k++) {
-        const int *l = duo && k == 0 ? LEFT_DUO0  : LEFT[k];
-        const int *r = duo && k == 0 ? RIGHT_DUO0 : RIGHT[k];
-        const int *p = duo && k == 0 ? PICK_DUO0  : PICK[k];
+        KeyLayout lay = LayoutFor(g, k);
+        bool right = KeymapPressed(lay, ACT_RIGHT) || (!duo && IsKeyPressed(KEY_RIGHT));
+        bool left  = KeymapPressed(lay, ACT_LEFT)  || (!duo && IsKeyPressed(KEY_LEFT));
+        bool pick  = KeymapPressed(lay, ACT_ZAP)   || (!duo && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)));
         int *ch = &g->character[k];
         int nav = PadNav(g, k);
-        if (!g->picked[k] && (AnyPressed(r, 2) || nav > 0)) *ch = (*ch + 1) % CHARACTER_COUNT;
-        if (!g->picked[k] && (AnyPressed(l, 2) || nav < 0)) *ch = (*ch + CHARACTER_COUNT - 1) % CHARACTER_COUNT;
-        if (AnyPressed(p, 2) || PadA(g, k)) g->picked[k] = !g->picked[k];   /* press again to change your mind */
+        if (!g->picked[k] && (right || nav > 0)) *ch = (*ch + 1) % CHARACTER_COUNT;
+        if (!g->picked[k] && (left || nav < 0)) *ch = (*ch + CHARACTER_COUNT - 1) % CHARACTER_COUNT;
+        if (pick || PadA(g, k)) g->picked[k] = !g->picked[k];   /* press again to change your mind */
         if (PadB(g, k)) {   /* B: un-pick, or go back if you hadn't picked */
             if (g->picked[k]) g->picked[k] = false;
             else { g->screen = g->net ? SCREEN_ONLINE : SCREEN_MODE; g->net = NET_OFF; return; }
@@ -1751,7 +1745,9 @@ static void UpdateDrawSelect(Game *g, int sw, int sh)
             DrawCharacterInfo(&CHARACTERS[g->character[k]], k == 0 ? sw / 2 - 420 : sw / 2 + 80, iy, false, PLAYER_COLOR[k]);
     }
 
-    const char *hint = duo ? "P1: A/D + Space      P2: Left/Right + Enter      Gamepads: stick + A      Backspace / B: back"
+    const char *hint = duo ? TextFormat("P1: %s/%s + %s      P2: %s/%s + %s      Gamepads: stick + A      Backspace / B: back",
+                                        KeymapFirst(LAYOUT_P1, ACT_LEFT), KeymapFirst(LAYOUT_P1, ACT_RIGHT), KeymapFirst(LAYOUT_P1, ACT_ZAP),
+                                        KeymapFirst(LAYOUT_P2, ACT_LEFT), KeymapFirst(LAYOUT_P2, ACT_RIGHT), KeymapFirst(LAYOUT_P2, ACT_ZAP))
                            : "Left/Right to choose    Enter, A or click to begin    Backspace / B: back    N music";
     DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
     EndDrawing();
@@ -1863,6 +1859,202 @@ static void NetFrame(Game *g, float dt)
 
 /* ---------- main loop ---------- */
 
+/* ---------- Controls: which keys do what ---------- */
+
+static struct {
+    int layout;         /* KeyLayout being shown */
+    int row;            /* 0 = the layout tabs, 1..ACT_COUNT = actions, ACT_COUNT + 1 = the buttons */
+    int col;            /* key slot (0..KEY_SLOTS-1), or 0 Reset / 1 Done on the button row */
+    bool waiting;       /* waiting for the new key */
+    char note[200];
+    float noteTimer;
+} ctl;
+
+static void ControlsNote(const char *text)
+{
+    snprintf(ctl.note, sizeof ctl.note, "%s", text);
+    ctl.noteTimer = 5.0f;
+}
+
+/* "Move up", or "Player 2's Move up" when it belongs to the other player. */
+static const char *ActionOf(int layout, int action)
+{
+    if (layout == ctl.layout) return ACTION_NAMES[action];
+    return TextFormat("Player %d's %s", layout == LAYOUT_P1 ? 1 : 2, ACTION_NAMES[action]);
+}
+
+static void ControlsLeave(Game *g)
+{
+    ctl.waiting = false;
+    SetExitKey(KEY_ESCAPE);
+    g->screen = SCREEN_MODE;
+}
+
+static void UpdateDrawControls(Game *g, int sw, int sh)
+{
+    SetExitKey(KEY_NULL);   /* Esc must not close the game while on this screen */
+    const int buttons = ACT_COUNT + 1;
+    float dt = GetFrameTime();
+    if (ctl.noteTimer > 0) ctl.noteTimer -= dt;
+
+    /* layout of the page */
+    const int labelW = 230, boxW = 160, boxH = 38, rowH = 45, gapX = 14;
+    int tableW = labelW + KEY_SLOTS * (boxW + gapX);
+    int x0 = (sw - tableW) / 2;
+    int top = sh / 2 - (ACT_COUNT * rowH) / 2 + 4;
+    Rectangle tabs[LAYOUT_COUNT], boxes[ACT_COUNT][KEY_SLOTS], btn[2];
+    const int tabW = 220;
+    for (int l = 0; l < LAYOUT_COUNT; l++)
+        tabs[l] = (Rectangle){ sw / 2.0f - (LAYOUT_COUNT * (tabW + 10) - 10) / 2.0f + l * (tabW + 10), top - 70.0f, tabW, 40 };
+    for (int a = 0; a < ACT_COUNT; a++)
+        for (int s = 0; s < KEY_SLOTS; s++)
+            boxes[a][s] = (Rectangle){ (float)(x0 + labelW + s * (boxW + gapX)), (float)(top + a * rowH), boxW, boxH };
+    float by = top + ACT_COUNT * rowH + 14.0f;
+    btn[0] = (Rectangle){ sw / 2.0f - 230, by, 220, 42 };
+    btn[1] = (Rectangle){ sw / 2.0f + 10, by, 220, 42 };
+
+    Vector2 mouse = GetMousePosition();
+    bool moved = GetMouseDelta().x != 0 || GetMouseDelta().y != 0;
+    bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    bool activate = false;
+
+    if (ctl.waiting) {
+        /* the next key pressed goes in the box */
+        int key = GetKeyPressed();
+        int a = ctl.row - 1, s = ctl.col;
+        if (click) ctl.waiting = false;
+        else if (key == KEY_ESCAPE) { ctl.waiting = false; ControlsNote("Nothing changed."); }
+        else if (key > 0 && KeyReserved(key)) {
+            const char *why = key == KEY_M ? "M opens the map" : key == KEY_N ? "N turns the music on and off"
+                            : key == KEY_F11 ? "F11 is for full screen" : key == KEY_DELETE ? "Delete clears a box"
+                            : "Esc and Backspace are for going back";
+            ControlsNote(TextFormat("%s, so it can't be used here. Try another key!", why));
+        } else if (key > 0) {
+            int ol = 0, oa = 0;
+            int old = KeymapGet(ctl.layout, a, s);
+            int r = KeymapSet(ctl.layout, a, s, key, &ol, &oa);
+            if (r == SET_REFUSED)
+                ControlsNote(TextFormat("%s is the only key for %s. Give that another key first.", KeyName(key), ActionOf(ol, oa)));
+            else {
+                if (r == SET_SWAPPED)
+                    ControlsNote(TextFormat("%s now uses %s, and %s gets %s instead.", ACTION_NAMES[a], KeyName(key), ActionOf(ol, oa), KeyName(old)));
+                else if (r == SET_TAKEN)
+                    ControlsNote(TextFormat("%s now uses %s (it was %s's key).", ACTION_NAMES[a], KeyName(key), ActionOf(ol, oa)));
+                else
+                    ControlsNote(TextFormat("%s now uses %s.", ACTION_NAMES[a], KeyName(key)));
+                if (!KeymapSave()) ControlsNote("Couldn't save keys.cfg next to the game. The keys work until you quit.");
+            }
+            ctl.waiting = false;
+        }
+    } else {
+        /* move around with the arrow keys (always, whatever the keys are set to) or the mouse */
+        if (IsKeyPressed(KEY_DOWN)) { ctl.row = (ctl.row + 1) % (buttons + 1); if (ctl.row == buttons) ctl.col = 1; }
+        if (IsKeyPressed(KEY_UP))   { ctl.row = (ctl.row + buttons) % (buttons + 1); if (ctl.row == buttons) ctl.col = 1; }
+        int dx = IsKeyPressed(KEY_RIGHT) - IsKeyPressed(KEY_LEFT);
+        if (dx) {
+            if (ctl.row == 0) ctl.layout = (ctl.layout + LAYOUT_COUNT + dx) % LAYOUT_COUNT;
+            else if (ctl.row == buttons) ctl.col = dx > 0;
+            else ctl.col = (ctl.col + KEY_SLOTS + dx) % KEY_SLOTS;
+        }
+        if (IsKeyPressed(KEY_TAB)) ctl.layout = (ctl.layout + 1) % LAYOUT_COUNT;
+        if (ctl.row >= 1 && ctl.row <= ACT_COUNT && ctl.col >= KEY_SLOTS) ctl.col = 0;
+        activate = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || IsKeyPressed(KEY_SPACE) || PadA(g, -1);
+
+        for (int l = 0; l < LAYOUT_COUNT; l++)
+            if (CheckCollisionPointRec(mouse, tabs[l]) && click) { ctl.layout = l; ctl.row = 0; }
+        for (int a = 0; a < ACT_COUNT; a++)
+            for (int s = 0; s < KEY_SLOTS; s++)
+                if (CheckCollisionPointRec(mouse, boxes[a][s])) {
+                    if (moved || click) { ctl.row = a + 1; ctl.col = s; }
+                    if (click) activate = true;
+                }
+        for (int b = 0; b < 2; b++)
+            if (CheckCollisionPointRec(mouse, btn[b])) {
+                if (moved || click) { ctl.row = buttons; ctl.col = b; }
+                if (click) activate = true;
+            }
+
+        if (IsKeyPressed(KEY_DELETE) && ctl.row >= 1 && ctl.row <= ACT_COUNT) {
+            int a = ctl.row - 1;
+            int before = KeymapGet(ctl.layout, a, ctl.col);
+            KeymapClear(ctl.layout, a, ctl.col);
+            if (KeymapGet(ctl.layout, a, ctl.col) == before && before >= 0)
+                ControlsNote(TextFormat("%s needs at least one key.", ACTION_NAMES[a]));
+            else KeymapSave();
+        }
+        if (activate) {
+            if (ctl.row >= 1 && ctl.row <= ACT_COUNT) {
+                ctl.waiting = true;
+                while (GetKeyPressed() != 0) { }   /* forget the Enter that started it */
+            } else if (ctl.row == buttons && ctl.col == 0) {
+                KeymapReset(ctl.layout);
+                KeymapSave();
+                ControlsNote(TextFormat("%s is back to the usual keys.", LAYOUT_NAMES[ctl.layout]));
+            } else if (ctl.row == buttons && ctl.col == 1) {
+                ControlsLeave(g);
+            }
+        }
+        if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressed(KEY_ESCAPE) || PadB(g, -1)) ControlsLeave(g);
+    }
+    while (GetCharPressed() != 0) { }
+
+    BeginDrawing();
+    DrawStarfield(sw, sh);
+    const char *title = "Controls";
+    DrawText(title, (sw - MeasureText(title, 40)) / 2, top - 136, 40, MIST);
+
+    for (int l = 0; l < LAYOUT_COUNT; l++) {
+        bool on = l == ctl.layout, focus = on && ctl.row == 0;
+        Color accent = l == LAYOUT_SOLO ? MINT : PLAYER_COLOR[l - 1];
+        DrawRectangleRounded(tabs[l], 0.4f, 8, on ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 220 });
+        DrawRectangleRoundedLinesEx(tabs[l], 0.4f, 8, focus ? 3 : on ? 2 : 1, ColorAlpha(accent, on ? 1.0f : 0.35f));
+        DrawText(LAYOUT_NAMES[l], (int)(tabs[l].x + (tabW - MeasureText(LAYOUT_NAMES[l], 20)) / 2), (int)tabs[l].y + 10, 20,
+                 on ? accent : ColorAlpha(MIST, 0.7f));
+    }
+
+    float t = (float)GetTime();
+    for (int a = 0; a < ACT_COUNT; a++) {
+        bool rowOn = ctl.row == a + 1;
+        int y = top + a * rowH;
+        if (rowOn) DrawRectangleRounded((Rectangle){ x0 - 12.0f, y - 4.0f, tableW + 12.0f, boxH + 8.0f }, 0.3f, 8, (Color){ 20, 40, 44, 200 });
+        DrawText(ACTION_NAMES[a], x0, y + 9, 22, rowOn ? MINT : MIST);
+        for (int s = 0; s < KEY_SLOTS; s++) {
+            Rectangle r = boxes[a][s];
+            bool sel = rowOn && ctl.col == s, wait = sel && ctl.waiting;
+            int key = KeymapGet(ctl.layout, a, s);
+            DrawRectangleRounded(r, 0.3f, 8, wait ? (Color){ 40, 70, 74, 255 } : (Color){ 11, 22, 26, 235 });
+            Color edge = wait ? ColorAlpha(MINT, 0.6f + 0.4f * sinf(t * 8)) : sel ? MINT : ColorAlpha(MINT, key >= 0 ? 0.35f : 0.15f);
+            DrawRectangleRoundedLinesEx(r, 0.3f, 8, sel ? 2.5f : 1, edge);
+            const char *txt = wait ? "press a key..." : key >= 0 ? KeyName(key) : "";   /* empty box: blank ("-" can be a key) */
+            int fs = 20;
+            while (MeasureText(txt, fs) > r.width - 12 && fs > 12) fs -= 2;
+            DrawText(txt, (int)(r.x + (r.width - MeasureText(txt, fs)) / 2), (int)(r.y + (r.height - fs) / 2), fs,
+                     wait ? MINT : key >= 0 ? MIST : ColorAlpha(MIST, 0.3f));
+        }
+    }
+
+    const char *names[2] = { "Usual keys", "Done" };
+    for (int b = 0; b < 2; b++) {
+        bool sel = ctl.row == buttons && ctl.col == b;
+        DrawRectangleRounded(btn[b], 0.4f, 8, sel ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 220 });
+        DrawRectangleRoundedLinesEx(btn[b], 0.4f, 8, sel ? 3 : 1, ColorAlpha(MINT, sel ? 1.0f : 0.4f));
+        DrawText(names[b], (int)(btn[b].x + (btn[b].width - MeasureText(names[b], 22)) / 2), (int)btn[b].y + 10, 22, sel ? MINT : MIST);
+    }
+
+    int ny = (int)by + 60;
+    const char *extra = ctl.layout == LAYOUT_P2 ? "The zap key also brings you back after a bump-out."
+                      : "The mouse works too: left-click aims and zaps, right-click observes.  Zap or R brings you back after a bump-out.";
+    if (ctl.noteTimer > 0)
+        DrawText(ctl.note, (sw - MeasureText(ctl.note, 20)) / 2, ny, 20, MINT);
+    else
+        DrawText(extra, (sw - MeasureText(extra, 18)) / 2, ny, 18, ColorAlpha(MIST, 0.6f));
+
+    const char *hint = ctl.waiting ? "Press the new key    Esc: keep the old one"
+                                   : "Arrows: move    Enter or click: change a key    Delete: clear a box    Tab: next player    Backspace: back";
+    DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
+    EndDrawing();
+}
+
 int main(void)
 {
     SetTraceLogLevel(LOG_WARNING);
@@ -1883,6 +2075,7 @@ int main(void)
     WorldInitGraphics(&world);
     SpaceLoad(seed);
     CharactersLoad();
+    KeymapLoad();
     ParticlesLoad();
     srand(seed ^ 0x9e3779b9u);
     worldSeed = seed;
@@ -1918,6 +2111,7 @@ int main(void)
         if (g.screen == SCREEN_ONLINE)   { UpdateDrawOnline(&g, sw, sh);         continue; }
         if (g.screen == SCREEN_SELECT)   { UpdateDrawSelect(&g, sw, sh);         continue; }
         if (g.screen == SCREEN_MOLECULE) { UpdateDrawMoleculeSelect(&g, sw, sh); continue; }
+        if (g.screen == SCREEN_CONTROLS) { UpdateDrawControls(&g, sw, sh);       continue; }
         if (g.screen == SCREEN_CONNECTING) {
             UpdateDrawWaiting(&g, sw, sh, TextFormat("Joining %s", g.address),
                               NetClientConnected() ? "Getting the world ready..." : "Saying hello to the host...",
