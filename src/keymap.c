@@ -9,7 +9,7 @@ const char *glfwGetKeyName(int key, int scancode);
 const char *const ACTION_NAMES[ACT_COUNT] = {
     "Move up", "Move down", "Move left", "Move right", "Zap (slime)", "Observe", "Place block", "Choose block",
 };
-const char *const LAYOUT_NAMES[LAYOUT_COUNT] = { "1 Player", "Player 1 of 2", "Player 2 of 2" };
+const char *const LAYOUT_NAMES[LAYOUT_COUNT] = { "1 Player", "Player 1 of 2", "Player 2 of 2", "Gamepad" };
 
 static const int DEFAULTS[LAYOUT_COUNT][ACT_COUNT][KEY_SLOTS] = {
     [LAYOUT_SOLO] = {
@@ -24,6 +24,13 @@ static const int DEFAULTS[LAYOUT_COUNT][ACT_COUNT][KEY_SLOTS] = {
         { KEY_UP, -1, -1 }, { KEY_DOWN, -1, -1 }, { KEY_LEFT, -1, -1 }, { KEY_RIGHT, -1, -1 },
         { KEY_ENTER, KEY_RIGHT_CONTROL, KEY_KP_0 }, { KEY_RIGHT_SHIFT, KEY_KP_1, -1 },
         { KEY_SLASH, KEY_KP_2, -1 }, { KEY_PERIOD, KEY_KP_3, -1 },
+    },
+    [LAYOUT_PAD] = {   /* gamepad buttons, Xbox names: d-pad to move, A/RB/RT zap, Y/LB observe, X place, B choose */
+        { GAMEPAD_BUTTON_LEFT_FACE_UP, -1, -1 }, { GAMEPAD_BUTTON_LEFT_FACE_DOWN, -1, -1 },
+        { GAMEPAD_BUTTON_LEFT_FACE_LEFT, -1, -1 }, { GAMEPAD_BUTTON_LEFT_FACE_RIGHT, -1, -1 },
+        { GAMEPAD_BUTTON_RIGHT_FACE_DOWN, GAMEPAD_BUTTON_RIGHT_TRIGGER_1, GAMEPAD_BUTTON_RIGHT_TRIGGER_2 },
+        { GAMEPAD_BUTTON_RIGHT_FACE_UP, GAMEPAD_BUTTON_LEFT_TRIGGER_1, -1 },
+        { GAMEPAD_BUTTON_RIGHT_FACE_LEFT, -1, -1 }, { GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, -1, -1 },
     },
 };
 
@@ -48,7 +55,9 @@ void KeymapLoad(void)
         if (l < 0 || l >= LAYOUT_COUNT || a < 0 || a >= ACT_COUNT) continue;
         bool ok = false;
         for (int s = 0; s < KEY_SLOTS; s++) {
-            if (k[s] < -1 || k[s] > 400 || KeyReserved(k[s])) k[s] = -1;
+            bool bad = l == LAYOUT_PAD ? k[s] == 0 || k[s] > GAMEPAD_BUTTON_RIGHT_THUMB || ButtonReserved(k[s])
+                                       : k[s] > 400 || KeyReserved(k[s]);
+            if (k[s] < -1 || bad) k[s] = -1;
             ok |= k[s] >= 0;
         }
         if (ok) memcpy(keys[l][a], k, sizeof k);   /* an action is never left without a key */
@@ -70,7 +79,11 @@ bool KeymapSave(void)
 int KeymapGet(KeyLayout l, KeyAction a, int slot) { return keys[l][a][slot]; }
 
 /* Layouts that are played at the same time as l: itself, and the other player of two. */
-static bool Together(int l, int m) { return l == m || (l != LAYOUT_SOLO && m != LAYOUT_SOLO); }
+static bool Together(int l, int m)
+{
+    if (l == LAYOUT_PAD || m == LAYOUT_PAD) return l == m;   /* buttons and keys never clash */
+    return l == m || (l != LAYOUT_SOLO && m != LAYOUT_SOLO);
+}
 
 int KeymapSet(KeyLayout l, KeyAction a, int slot, int key, int *otherLayout, int *otherAction)
 {
@@ -111,15 +124,60 @@ void KeymapClear(KeyLayout l, KeyAction a, int slot)
 
 bool KeymapDown(KeyLayout l, KeyAction a)
 {
+    if (l == LAYOUT_PAD) return false;   /* buttons: PadmapDown */
     for (int s = 0; s < KEY_SLOTS; s++) if (keys[l][a][s] >= 0 && IsKeyDown(keys[l][a][s])) return true;
     return false;
 }
 
 bool KeymapPressed(KeyLayout l, KeyAction a)
 {
+    if (l == LAYOUT_PAD) return false;   /* buttons: PadmapPressed */
     for (int s = 0; s < KEY_SLOTS; s++) if (keys[l][a][s] >= 0 && IsKeyPressed(keys[l][a][s])) return true;
     return false;
 }
+
+bool PadmapDown(int pad, KeyAction a)
+{
+    for (int s = 0; s < KEY_SLOTS; s++) if (keys[LAYOUT_PAD][a][s] > 0 && IsGamepadButtonDown(pad, keys[LAYOUT_PAD][a][s])) return true;
+    return false;
+}
+
+bool PadmapPressed(int pad, KeyAction a)
+{
+    for (int s = 0; s < KEY_SLOTS; s++) if (keys[LAYOUT_PAD][a][s] > 0 && IsGamepadButtonPressed(pad, keys[LAYOUT_PAD][a][s])) return true;
+    return false;
+}
+
+bool ButtonReserved(int button)
+{
+    return button == GAMEPAD_BUTTON_MIDDLE_RIGHT || button == GAMEPAD_BUTTON_MIDDLE;   /* Start, and the big middle button */
+}
+
+const char *ButtonName(int button)
+{
+    switch (button) {
+    case GAMEPAD_BUTTON_LEFT_FACE_UP:    return "D-pad Up";
+    case GAMEPAD_BUTTON_LEFT_FACE_DOWN:  return "D-pad Down";
+    case GAMEPAD_BUTTON_LEFT_FACE_LEFT:  return "D-pad Left";
+    case GAMEPAD_BUTTON_LEFT_FACE_RIGHT: return "D-pad Right";
+    case GAMEPAD_BUTTON_RIGHT_FACE_DOWN:  return "A";
+    case GAMEPAD_BUTTON_RIGHT_FACE_RIGHT: return "B";
+    case GAMEPAD_BUTTON_RIGHT_FACE_LEFT:  return "X";
+    case GAMEPAD_BUTTON_RIGHT_FACE_UP:    return "Y";
+    case GAMEPAD_BUTTON_LEFT_TRIGGER_1:  return "LB";
+    case GAMEPAD_BUTTON_LEFT_TRIGGER_2:  return "LT";
+    case GAMEPAD_BUTTON_RIGHT_TRIGGER_1: return "RB";
+    case GAMEPAD_BUTTON_RIGHT_TRIGGER_2: return "RT";
+    case GAMEPAD_BUTTON_MIDDLE_LEFT:  return "Back";
+    case GAMEPAD_BUTTON_MIDDLE:       return "Home";
+    case GAMEPAD_BUTTON_MIDDLE_RIGHT: return "Start";
+    case GAMEPAD_BUTTON_LEFT_THUMB:  return "Left stick click";
+    case GAMEPAD_BUTTON_RIGHT_THUMB: return "Right stick click";
+    default: return "";
+    }
+}
+
+const char *KeymapName(KeyLayout l, int code) { return l == LAYOUT_PAD ? ButtonName(code) : KeyName(code); }
 
 bool KeyReserved(int key)
 {
@@ -190,7 +248,7 @@ const char *KeyName(int key)
 
 const char *KeymapFirst(KeyLayout l, KeyAction a)
 {
-    for (int s = 0; s < KEY_SLOTS; s++) if (keys[l][a][s] >= 0) return KeyName(keys[l][a][s]);
+    for (int s = 0; s < KEY_SLOTS; s++) if (keys[l][a][s] >= 0) return KeymapName(l, keys[l][a][s]);
     return "?";
 }
 
@@ -201,13 +259,14 @@ const char *KeymapAll(KeyLayout l, KeyAction a)
     for (int s = 0; s < KEY_SLOTS; s++) {
         if (keys[l][a][s] < 0) continue;
         size_t n = strlen(b);
-        snprintf(b + n, 64 - n, "%s%s", n ? "/" : "", KeyName(keys[l][a][s]));
+        snprintf(b + n, 64 - n, "%s%s", n ? "/" : "", KeymapName(l, keys[l][a][s]));
     }
     return b;
 }
 
 const char *KeymapMoveName(KeyLayout l)
 {
+    if (l == LAYOUT_PAD) return "Stick";   /* the left stick always moves */
     int u = keys[l][ACT_UP][0], d = keys[l][ACT_DOWN][0], le = keys[l][ACT_LEFT][0], r = keys[l][ACT_RIGHT][0];
     if (u == KEY_W && le == KEY_A && d == KEY_S && r == KEY_D) return "WASD";
     if (u == KEY_UP && le == KEY_LEFT && d == KEY_DOWN && r == KEY_RIGHT) return "the Arrows";

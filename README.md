@@ -290,13 +290,17 @@ Particle stats are in `src/particles.c`. Atoms and molecules are in `src/chemist
 
 ## Controls
 
-The keys below are the usual ones. To change them, press **C** (or click **Controls**) on the "How many players?"
-screen. There are three sets: one player alone, and Player 1 and Player 2 when two share the keyboard.
+The keys and buttons below are the usual ones. To change them, press **C** (or **Y** on a gamepad, or click
+**Controls**) on the "How many players?" screen. There are four sets: one player alone, Player 1 and Player 2
+when two share the keyboard, and **Gamepad**. Every gamepad uses the Gamepad set.
 
-- **Changing a key:** click a box (or move there with the arrows and press Enter), then press the new key.
-  Each action can have up to three keys.
-- **Clearing a box:** press Delete. Every action always keeps at least one key.
-- **Usual keys:** puts the set you're looking at back to normal.
+- **Changing a key:** click a box (or move there with the arrows or d-pad and press Enter or A), then press the new
+  key. On the Gamepad tab, press the new button on any gamepad instead. Each action can have up to three.
+- **Clearing a box:** press Delete (or X on a gamepad). Every action always keeps at least one.
+- **Usual keys / Usual buttons:** puts the set you're looking at back to normal.
+- **Fixed on gamepads:** the left stick always moves, the right stick always aims and zaps, and Start always
+  brings you back. Menus always use A to pick and B to go back, so a remap can't lock you out of them.
+  Start and the big middle button can't be used.
 - **Clashes:** if the new key already does something else in the same game (the same set, or the other player's
   set when two share the keyboard), the two actions swap keys, and the screen says what changed.
 - **Kept keys:** Esc, Backspace, Delete, F11, M (map) and N (music) can't be used.
@@ -345,7 +349,9 @@ Gamepads (any controller raylib recognises, such as Xbox, PlayStation or Switch 
 | Aim and shoot | Push the right stick |
 | Observe | Y (top face button) or left bumper |
 | Choose / place a block | B / X |
-| Come back after a bonk | A or Start |
+| Come back after a bonk | Any zap button, or Start |
+
+Button names on the Controls screen are Xbox names. On PlayStation, A is Cross, B is Circle, X is Square and Y is Triangle.
 
 Playing alone, any gamepad works. With two players, gamepad 1 is Player 1 and gamepad 2 is Player 2,
 so with one gamepad Player 1 uses it and Player 2 uses the arrows. The keyboard keeps working alongside gamepads.
@@ -376,7 +382,7 @@ Everyone:
 - `src/world.c`: procedural asteroid (noise), tiles (void, nebula, stardust, regolith, crystal, meteor), collision, fog of war, minimap, beacons
 - `src/characters.c`: playable characters and their stats
 - `src/ghost.c`: how the players look: glowing ghosts with big eyes, little arms and a wispy tail that streams behind them, each with its own colour and something to wear (drawing only, not part of the rules)
-- `src/keymap.c`: which keys do what for one player, Player 1 and Player 2, changed on the Controls screen and saved in `keys.cfg` (this computer only, not part of the rules)
+- `src/keymap.c`: which keys do what for one player, Player 1 and Player 2, and which gamepad buttons do what, changed on the Controls screen and saved in `keys.cfg` (this computer only, not part of the rules)
 - `src/particles.c`: particle enemy types, stats and sprite textures
 - `src/slime.c`: slime colours and which particles each one is good at (part of the rules)
 - `src/build.c`: the blocks you can build and their recipes (part of the rules)

@@ -176,9 +176,8 @@ static bool Won(void) { return sim.lab.done; }
 typedef struct {
     bool on;      /* plugged in */
     int navX;     /* -1 / +1 on the frame the stick or d-pad is pushed left / right */
-    bool a, b, start;
-    bool observe; /* Y or left bumper pressed */
-    bool x;       /* X (left face button) pressed: build */
+    int navY;     /* -1 / +1 on the frame the stick or d-pad is pushed up / down */
+    bool a, b, start;   /* menus always use these, whatever the Controls screen says */
 } PadState;
 
 static PadState pads[MAX_PADS];
@@ -186,24 +185,27 @@ static PadState pads[MAX_PADS];
 /* Call once per frame, before any screen reads `pads`. */
 static void PadsUpdate(void)
 {
-    static int prevDir[MAX_PADS];
+    static int prevDir[MAX_PADS], prevDirY[MAX_PADS];
     for (int i = 0; i < MAX_PADS; i++) {
         PadState *p = &pads[i];
         *p = (PadState){ 0 };
-        if (!IsGamepadAvailable(i)) { prevDir[i] = 0; continue; }
+        if (!IsGamepadAvailable(i)) { prevDir[i] = prevDirY[i] = 0; continue; }
         p->on = true;
         float x = GetGamepadAxisMovement(i, GAMEPAD_AXIS_LEFT_X);
         int dir = x > 0.5f ? 1 : x < -0.5f ? -1 : 0;
         if (dir != 0 && dir != prevDir[i]) p->navX = dir;   /* one step per push */
         prevDir[i] = dir;
+        float y = GetGamepadAxisMovement(i, GAMEPAD_AXIS_LEFT_Y);
+        int dirY = y > 0.5f ? 1 : y < -0.5f ? -1 : 0;
+        if (dirY != 0 && dirY != prevDirY[i]) p->navY = dirY;
+        prevDirY[i] = dirY;
         if (IsGamepadButtonPressed(i, GAMEPAD_BUTTON_LEFT_FACE_RIGHT)) p->navX = 1;
         if (IsGamepadButtonPressed(i, GAMEPAD_BUTTON_LEFT_FACE_LEFT))  p->navX = -1;
+        if (IsGamepadButtonPressed(i, GAMEPAD_BUTTON_LEFT_FACE_DOWN))  p->navY = 1;
+        if (IsGamepadButtonPressed(i, GAMEPAD_BUTTON_LEFT_FACE_UP))    p->navY = -1;
         p->a     = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
         p->b     = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT);
         p->start = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_MIDDLE_RIGHT);
-        p->x = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_LEFT);
-        p->observe = IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_UP) ||
-                     IsGamepadButtonPressed(i, GAMEPAD_BUTTON_LEFT_TRIGGER_1);
     }
 }
 
@@ -229,6 +231,13 @@ static bool HasPad(const Game *g, int k)
     return false;
 }
 
+/* Whose names to show in hints for local player k: their gamepad's buttons if they have one, else their keys. */
+static KeyLayout ShownLayout(const Game *g, int k)
+{
+    if (HasPad(g, k)) return LAYOUT_PAD;
+    return g->players == 1 ? LAYOUT_SOLO : k == 0 ? LAYOUT_P1 : LAYOUT_P2;
+}
+
 /* Gamepad part of a player's input. */
 static void PadInput(const Game *g, int k, PlayerInput *in)
 {
@@ -236,24 +245,23 @@ static void PadInput(const Game *g, int k, PlayerInput *in)
         if (!PadOwned(g, k, i)) continue;
         Vector2 mv = { GetGamepadAxisMovement(i, GAMEPAD_AXIS_LEFT_X), GetGamepadAxisMovement(i, GAMEPAD_AXIS_LEFT_Y) };
         if (Vector2Length(mv) < DEADZONE) mv = (Vector2){ 0 };
-        if (IsGamepadButtonDown(i, GAMEPAD_BUTTON_LEFT_FACE_UP))    mv.y -= 1;
-        if (IsGamepadButtonDown(i, GAMEPAD_BUTTON_LEFT_FACE_DOWN))  mv.y += 1;
-        if (IsGamepadButtonDown(i, GAMEPAD_BUTTON_LEFT_FACE_LEFT))  mv.x -= 1;
-        if (IsGamepadButtonDown(i, GAMEPAD_BUTTON_LEFT_FACE_RIGHT)) mv.x += 1;
+        /* the left stick always moves; the move buttons (the d-pad, unless changed) too */
+        if (PadmapDown(i, ACT_UP))    mv.y -= 1;
+        if (PadmapDown(i, ACT_DOWN))  mv.y += 1;
+        if (PadmapDown(i, ACT_LEFT))  mv.x -= 1;
+        if (PadmapDown(i, ACT_RIGHT)) mv.x += 1;
         if (Vector2Length(mv) > 1) mv = Vector2Normalize(mv);
         if (Vector2Length(in->move) < 0.1f) in->move = mv;   /* keyboard wins if both are used */
 
-        /* A / right bumper / right trigger: slime where you face. Right stick: aim and slime. */
-        if (IsGamepadButtonDown(i, GAMEPAD_BUTTON_RIGHT_FACE_DOWN) ||
-            IsGamepadButtonDown(i, GAMEPAD_BUTTON_RIGHT_TRIGGER_1) ||
-            IsGamepadButtonDown(i, GAMEPAD_BUTTON_RIGHT_TRIGGER_2)) in->shoot = true;
+        /* the zap buttons slime where you face; the right stick aims and slimes */
+        if (PadmapDown(i, ACT_ZAP)) in->shoot = true;
         Vector2 aim = { GetGamepadAxisMovement(i, GAMEPAD_AXIS_RIGHT_X), GetGamepadAxisMovement(i, GAMEPAD_AXIS_RIGHT_Y) };
         if (Vector2Length(aim) > 0.4f) { in->aim = Vector2Normalize(aim); in->shoot = true; }
 
-        if (pads[i].a || pads[i].start) in->respawn = true;
-        if (pads[i].observe) in->observe = true;
-        if (pads[i].x) in->build = true;
-        if (pads[i].b) in->cycle = true;
+        if (PadmapPressed(i, ACT_ZAP) || pads[i].start) in->respawn = true;
+        if (PadmapPressed(i, ACT_OBSERVE)) in->observe = true;
+        if (PadmapPressed(i, ACT_BUILD))   in->build = true;
+        if (PadmapPressed(i, ACT_CYCLE))   in->cycle = true;
     }
 }
 
@@ -594,9 +602,8 @@ static void HandleEvents(Game *g)
             if (IsLocal(g, ev->player) && !g->seenEye) {
                 g->seenEye = true;
                 int k = LocalOf(g, ev->player);
-                ShowMessage(g, HasPad(g, k) ? "An observer eye! Press Y when particles chase you, to freeze them all."
-                                            : TextFormat("An observer eye! Press %s when particles chase you, to freeze them all.",
-                                                         KeymapFirst(LayoutFor(g, k), ACT_OBSERVE)));
+                ShowMessage(g, TextFormat("An observer eye! Press %s when particles chase you, to freeze them all.",
+                                          KeymapFirst(ShownLayout(g, k), ACT_OBSERVE)));
                 g->messageTimer = 5.0f;
             }
             break;
@@ -716,10 +723,12 @@ static void HandleEvents(Game *g)
             if (k < 0) break;
             if (g->players == 1)
                 ShowMessage(g, TextFormat("Bonk! Too many bumps.  Press %s%s to try again.",
-                                          KeymapFirst(LAYOUT_SOLO, ACT_ZAP), HasPad(g, 0) ? " or A" : ""));
+                                          KeymapFirst(LAYOUT_SOLO, ACT_ZAP),
+                                          HasPad(g, 0) ? TextFormat(" or %s", KeymapFirst(LAYOUT_PAD, ACT_ZAP)) : ""));
             else
                 ShowMessage(g, TextFormat("Bonk! %s needs a rest.  Press %s%s to come back.", Who(g, k),
-                                          KeymapFirst(LayoutFor(g, k), ACT_ZAP), HasPad(g, k) ? " or A" : ""));
+                                          KeymapFirst(LayoutFor(g, k), ACT_ZAP),
+                                          HasPad(g, k) ? TextFormat(" or %s", KeymapFirst(LAYOUT_PAD, ACT_ZAP)) : ""));
         } break;
         }
     }
@@ -733,9 +742,8 @@ static void CheckBuildIntro(Game *g)
     for (int m = 0; m < MOLECULE_COUNT; m++) {
         if (SimStock(&sim, m) <= 0) continue;
         g->seenBuildIntro = true;
-        ShowMessage(g, HasPad(g, 0) ? "You have molecules to build with! Press B to choose a block and X to place it."
-                                    : TextFormat("You have molecules to build with! Press %s to choose a block and %s to place it.",
-                                                 KeymapFirst(LayoutFor(g, 0), ACT_CYCLE), KeymapFirst(LayoutFor(g, 0), ACT_BUILD)));
+        ShowMessage(g, TextFormat("You have molecules to build with! Press %s to choose a block and %s to place it.",
+                                  KeymapFirst(ShownLayout(g, 0), ACT_CYCLE), KeymapFirst(ShownLayout(g, 0), ACT_BUILD)));
         g->messageTimer = 6.0f;
         ShowBuildHint(g, g->pid[0]);
         return;
@@ -1198,7 +1206,9 @@ static void DrawHud(Game *g, int sw, int sh)
         DrawText(g->message, (sw - w) / 2, sh / 3, fs, MIST);
     }
     const char *help = g->players == 1
-        ? (HasPad(g, 0) ? "Stick move   A: slime   Y: observe   B/X: choose/place block   M map   N music"
+        ? (HasPad(g, 0) ? TextFormat("Stick move   %s: slime   %s: observe   %s/%s: choose/place block   M map   N music",
+                                     KeymapFirst(LAYOUT_PAD, ACT_ZAP), KeymapFirst(LAYOUT_PAD, ACT_OBSERVE),
+                                     KeymapFirst(LAYOUT_PAD, ACT_CYCLE), KeymapFirst(LAYOUT_PAD, ACT_BUILD))
                         : TextFormat("%s move   %s/Click: slime   %s/Right-click: observe   %s/%s: choose/place block   M map   N music",
                                      KeymapMoveName(LAYOUT_SOLO), KeymapFirst(LAYOUT_SOLO, ACT_ZAP),
                                      KeymapFirst(LAYOUT_SOLO, ACT_OBSERVE), KeymapFirst(LAYOUT_SOLO, ACT_CYCLE),
@@ -1492,14 +1502,18 @@ static void UpdateDrawMode(Game *g, int sw, int sh)
     bool overC = CheckCollisionPointRec(mouse, cb);
     DrawRectangleRounded(cb, 0.4f, 8, overC ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 230 });
     DrawRectangleRoundedLinesEx(cb, 0.4f, 8, overC ? 2 : 1, ColorAlpha(MINT, overC ? 0.9f : 0.4f));
-    const char *cl = "Controls  (C)";
-    DrawText(cl, (int)(cb.x + (cb.width - MeasureText(cl, 20)) / 2), (int)cb.y + 10, 20, overC ? MINT : MIST);
-    bool controls = IsKeyPressed(KEY_C) || (overC && IsMouseButtonPressed(MOUSE_BUTTON_LEFT));
-
     int padCount = 0;
-    for (int i = 0; i < MAX_PADS; i++) padCount += pads[i].on;
+    bool padY = false;   /* Y on any gamepad opens Controls too */
+    for (int i = 0; i < MAX_PADS; i++) {
+        padCount += pads[i].on;
+        padY |= pads[i].on && IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_UP);
+    }
+    const char *cl = padCount ? "Controls  (C / Y)" : "Controls  (C)";
+    DrawText(cl, (int)(cb.x + (cb.width - MeasureText(cl, 20)) / 2), (int)cb.y + 10, 20, overC ? MINT : MIST);
+    bool controls = IsKeyPressed(KEY_C) || padY || (overC && IsMouseButtonPressed(MOUSE_BUTTON_LEFT));
+
     const char *hint = padCount == 0 ? "Left/Right to choose    Enter or click to pick    C controls    N music"
-                     : TextFormat("Left/Right to choose    Enter, A or click to pick    C controls    N music      %d gamepad%s connected",
+                     : TextFormat("Left/Right to choose    Enter, A or click to pick    C/Y controls    N music      %d gamepad%s connected",
                                   padCount, padCount == 1 ? "" : "s");
     DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
     EndDrawing();
@@ -1918,12 +1932,38 @@ static void UpdateDrawControls(Game *g, int sw, int sh)
     bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     bool activate = false;
 
+    bool padTab = ctl.layout == LAYOUT_PAD;
     if (ctl.waiting) {
-        /* the next key pressed goes in the box */
+        /* the next key (or, on the Gamepad tab, button) pressed goes in the box */
         int key = GetKeyPressed();
+        int button = 0;
+        for (int i = 0; i < MAX_PADS && !button; i++)
+            for (int b = 1; b <= GAMEPAD_BUTTON_RIGHT_THUMB && !button; b++)
+                if (IsGamepadButtonPressed(i, b)) button = b;
         int a = ctl.row - 1, s = ctl.col;
         if (click) ctl.waiting = false;
-        else if (key == KEY_ESCAPE) { ctl.waiting = false; ControlsNote("Nothing changed."); }
+        else if (key == KEY_ESCAPE || (padTab && button == GAMEPAD_BUTTON_MIDDLE_RIGHT)) { ctl.waiting = false; ControlsNote("Nothing changed."); }
+        else if (padTab) {
+            if (button == GAMEPAD_BUTTON_MIDDLE)
+                ControlsNote("The middle button belongs to the computer, so it can't be used here. Try another button!");
+            else if (button > 0) {
+                int ol = 0, oa = 0;
+                int old = KeymapGet(LAYOUT_PAD, a, s);
+                int r = KeymapSet(LAYOUT_PAD, a, s, button, &ol, &oa);
+                if (r == SET_REFUSED)
+                    ControlsNote(TextFormat("%s is the only button for %s. Give that another button first.", ButtonName(button), ACTION_NAMES[oa]));
+                else {
+                    if (r == SET_SWAPPED)
+                        ControlsNote(TextFormat("%s now uses %s, and %s gets %s instead.", ACTION_NAMES[a], ButtonName(button), ACTION_NAMES[oa], ButtonName(old)));
+                    else if (r == SET_TAKEN)
+                        ControlsNote(TextFormat("%s now uses %s (it was %s's button).", ACTION_NAMES[a], ButtonName(button), ACTION_NAMES[oa]));
+                    else
+                        ControlsNote(TextFormat("%s now uses %s.", ACTION_NAMES[a], ButtonName(button)));
+                    if (!KeymapSave()) ControlsNote("Couldn't save keys.cfg next to the game. The buttons work until you quit.");
+                }
+                ctl.waiting = false;
+            }
+        }
         else if (key > 0 && KeyReserved(key)) {
             const char *why = key == KEY_M ? "M opens the map" : key == KEY_N ? "N turns the music on and off"
                             : key == KEY_F11 ? "F11 is for full screen" : key == KEY_DELETE ? "Delete clears a box"
@@ -1947,10 +1987,13 @@ static void UpdateDrawControls(Game *g, int sw, int sh)
             ctl.waiting = false;
         }
     } else {
-        /* move around with the arrow keys (always, whatever the keys are set to) or the mouse */
-        if (IsKeyPressed(KEY_DOWN)) { ctl.row = (ctl.row + 1) % (buttons + 1); if (ctl.row == buttons) ctl.col = 1; }
-        if (IsKeyPressed(KEY_UP))   { ctl.row = (ctl.row + buttons) % (buttons + 1); if (ctl.row == buttons) ctl.col = 1; }
-        int dx = IsKeyPressed(KEY_RIGHT) - IsKeyPressed(KEY_LEFT);
+        /* move around with the arrow keys or a gamepad's stick and d-pad (always, whatever they
+           are set to do in play), or the mouse */
+        int padX = 0, padY = 0;
+        for (int i = 0; i < MAX_PADS; i++) { if (pads[i].navX) padX = pads[i].navX; if (pads[i].navY) padY = pads[i].navY; }
+        if (IsKeyPressed(KEY_DOWN) || padY > 0) { ctl.row = (ctl.row + 1) % (buttons + 1); if (ctl.row == buttons) ctl.col = 1; }
+        if (IsKeyPressed(KEY_UP) || padY < 0)   { ctl.row = (ctl.row + buttons) % (buttons + 1); if (ctl.row == buttons) ctl.col = 1; }
+        int dx = IsKeyPressed(KEY_RIGHT) - IsKeyPressed(KEY_LEFT) + padX;
         if (dx) {
             if (ctl.row == 0) ctl.layout = (ctl.layout + LAYOUT_COUNT + dx) % LAYOUT_COUNT;
             else if (ctl.row == buttons) ctl.col = dx > 0;
@@ -1974,12 +2017,14 @@ static void UpdateDrawControls(Game *g, int sw, int sh)
                 if (click) activate = true;
             }
 
-        if (IsKeyPressed(KEY_DELETE) && ctl.row >= 1 && ctl.row <= ACT_COUNT) {
+        bool padClear = false;   /* a gamepad's X clears a box (only on this screen) */
+        for (int i = 0; i < MAX_PADS; i++) padClear |= pads[i].on && IsGamepadButtonPressed(i, GAMEPAD_BUTTON_RIGHT_FACE_LEFT);
+        if ((IsKeyPressed(KEY_DELETE) || padClear) && ctl.row >= 1 && ctl.row <= ACT_COUNT) {
             int a = ctl.row - 1;
             int before = KeymapGet(ctl.layout, a, ctl.col);
             KeymapClear(ctl.layout, a, ctl.col);
             if (KeymapGet(ctl.layout, a, ctl.col) == before && before >= 0)
-                ControlsNote(TextFormat("%s needs at least one key.", ACTION_NAMES[a]));
+                ControlsNote(TextFormat("%s needs at least one %s.", ACTION_NAMES[a], padTab ? "button" : "key"));
             else KeymapSave();
         }
         if (activate) {
@@ -1989,7 +2034,7 @@ static void UpdateDrawControls(Game *g, int sw, int sh)
             } else if (ctl.row == buttons && ctl.col == 0) {
                 KeymapReset(ctl.layout);
                 KeymapSave();
-                ControlsNote(TextFormat("%s is back to the usual keys.", LAYOUT_NAMES[ctl.layout]));
+                ControlsNote(TextFormat("%s is back to the usual %s.", LAYOUT_NAMES[ctl.layout], padTab ? "buttons" : "keys"));
             } else if (ctl.row == buttons && ctl.col == 1) {
                 ControlsLeave(g);
             }
@@ -2005,7 +2050,7 @@ static void UpdateDrawControls(Game *g, int sw, int sh)
 
     for (int l = 0; l < LAYOUT_COUNT; l++) {
         bool on = l == ctl.layout, focus = on && ctl.row == 0;
-        Color accent = l == LAYOUT_SOLO ? MINT : PLAYER_COLOR[l - 1];
+        Color accent = l == LAYOUT_SOLO ? MINT : l == LAYOUT_PAD ? (Color){ 150, 175, 255, 255 } : PLAYER_COLOR[l - 1];
         DrawRectangleRounded(tabs[l], 0.4f, 8, on ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 220 });
         DrawRectangleRoundedLinesEx(tabs[l], 0.4f, 8, focus ? 3 : on ? 2 : 1, ColorAlpha(accent, on ? 1.0f : 0.35f));
         DrawText(LAYOUT_NAMES[l], (int)(tabs[l].x + (tabW - MeasureText(LAYOUT_NAMES[l], 20)) / 2), (int)tabs[l].y + 10, 20,
@@ -2025,7 +2070,8 @@ static void UpdateDrawControls(Game *g, int sw, int sh)
             DrawRectangleRounded(r, 0.3f, 8, wait ? (Color){ 40, 70, 74, 255 } : (Color){ 11, 22, 26, 235 });
             Color edge = wait ? ColorAlpha(MINT, 0.6f + 0.4f * sinf(t * 8)) : sel ? MINT : ColorAlpha(MINT, key >= 0 ? 0.35f : 0.15f);
             DrawRectangleRoundedLinesEx(r, 0.3f, 8, sel ? 2.5f : 1, edge);
-            const char *txt = wait ? "press a key..." : key >= 0 ? KeyName(key) : "";   /* empty box: blank ("-" can be a key) */
+            const char *txt = wait ? (padTab ? "press a button..." : "press a key...")
+                            : key >= 0 ? KeymapName(ctl.layout, key) : "";   /* empty box: blank ("-" can be a key) */
             int fs = 20;
             while (MeasureText(txt, fs) > r.width - 12 && fs > 12) fs -= 2;
             DrawText(txt, (int)(r.x + (r.width - MeasureText(txt, fs)) / 2), (int)(r.y + (r.height - fs) / 2), fs,
@@ -2033,7 +2079,7 @@ static void UpdateDrawControls(Game *g, int sw, int sh)
         }
     }
 
-    const char *names[2] = { "Usual keys", "Done" };
+    const char *names[2] = { padTab ? "Usual buttons" : "Usual keys", "Done" };
     for (int b = 0; b < 2; b++) {
         bool sel = ctl.row == buttons && ctl.col == b;
         DrawRectangleRounded(btn[b], 0.4f, 8, sel ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 220 });
@@ -2042,15 +2088,22 @@ static void UpdateDrawControls(Game *g, int sw, int sh)
     }
 
     int ny = (int)by + 60;
+    int padCount = 0;
+    for (int i = 0; i < MAX_PADS; i++) padCount += pads[i].on;
     const char *extra = ctl.layout == LAYOUT_P2 ? "The zap key also brings you back after a bump-out."
+                      : padTab ? (padCount == 0 ? "No gamepad found: plug one in to try new buttons. Every gamepad uses these."
+                                                : "Every gamepad uses these. The left stick always moves, the right stick aims and zaps,\n"
+                                                  "Start or zap brings you back, and menus always use A to pick and B to go back.")
                       : "The mouse works too: left-click aims and zaps, right-click observes.  Zap or R brings you back after a bump-out.";
     if (ctl.noteTimer > 0)
         DrawText(ctl.note, (sw - MeasureText(ctl.note, 20)) / 2, ny, 20, MINT);
     else
         DrawText(extra, (sw - MeasureText(extra, 18)) / 2, ny, 18, ColorAlpha(MIST, 0.6f));
 
-    const char *hint = ctl.waiting ? "Press the new key    Esc: keep the old one"
-                                   : "Arrows: move    Enter or click: change a key    Delete: clear a box    Tab: next player    Backspace: back";
+    const char *hint = ctl.waiting ? (padTab ? "Press the new button on the gamepad    Esc or Start: keep the old one"
+                                             : "Press the new key    Esc: keep the old one")
+                     : padCount > 0 ? "Arrows/d-pad: move    Enter, A or click: change    Delete or X: clear a box    Tab: next set    Backspace/B: back"
+                                    : "Arrows: move    Enter or click: change a key    Delete: clear a box    Tab: next set    Backspace: back";
     DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
     EndDrawing();
 }

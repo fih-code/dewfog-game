@@ -8,7 +8,9 @@
 
 #include <stdbool.h>
 
-typedef enum { LAYOUT_SOLO, LAYOUT_P1, LAYOUT_P2, LAYOUT_COUNT } KeyLayout;
+/* LAYOUT_PAD holds gamepad buttons instead of keys. Every gamepad uses it: gamepad 1
+   is Player 1 (or the one player) and gamepad 2 is Player 2. */
+typedef enum { LAYOUT_SOLO, LAYOUT_P1, LAYOUT_P2, LAYOUT_PAD, LAYOUT_COUNT } KeyLayout;
 
 typedef enum {
     ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT,
@@ -44,6 +46,16 @@ bool KeymapPressed(KeyLayout l, KeyAction a);
 
 /* Keys kept for other jobs (Esc, Backspace, Delete, F11, M map, N music). */
 bool KeyReserved(int key);
+
+/* Gamepad `pad`'s buttons for an action (LAYOUT_PAD). */
+bool PadmapDown(int pad, KeyAction a);
+bool PadmapPressed(int pad, KeyAction a);
+/* Buttons kept for other jobs: Start (start, come back) and the big middle button. */
+bool ButtonReserved(int button);
+/* "A", "RB", "D-pad Up"... (Xbox names) */
+const char *ButtonName(int button);
+/* A key's or a button's name, depending on the layout. */
+const char *KeymapName(KeyLayout l, int code);
 
 /* The name printed on the key, using this computer's keyboard layout where it can. */
 const char *KeyName(int key);
