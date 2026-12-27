@@ -18,7 +18,7 @@ The players and the particles are glowing creatures drawn with shapes, in `src/g
 
 The background music is `intro_tune.mp3`, streamed on a loop. It is loaded from the same folder as `./game`; if it is missing the game simply runs silently.
 
-## Characters
+## Souls
 
 | | Health | Speed | Special |
 |---|---|---|---|
@@ -29,12 +29,12 @@ The background music is `intro_tune.mp3`, streamed on a loop. It is loaded from 
 | Marigold | 6 | 155 | Heals a heart every 8 s |
 | Tumble | 4 | 145 | Double damage |
 
-Stats live in `src/characters.c`.
+The players are souls: glowing creatures with a wispy tail. Their stats live in `src/characters.c`.
 
 ## How to play
 
 1. Choose **1 Player**, **2 Players** or **Online**. Two players share one keyboard and screen; online, up to 4 friends each play on their own computer (see below). Either way you build together.
-   Each picks a character, and you're straight into play. You don't choose what to build beforehand.
+   Each picks a soul, and you're straight into play. You don't choose what to build beforehand.
    Press **C** (Back on a gamepad) at **any time** to open the **build menu** and choose an atom (H, C, N, O)
    or a molecule: **Water** (H2O), **Methane** (CH4), **Ammonia** (NH3), **Oxygen** (O2) or **Carbon dioxide** (CO2).
    Switch as often as you like: all your parts and atoms are kept. The game starts on Water. Offline, the game
@@ -74,7 +74,7 @@ A full bar lasts 24 minutes for air, 28 for water, 36 for warmth and 45 for food
 
 No server needed: one player's game is the host and the others join it.
 
-1. **Host:** choose **Online**, then **Host a game**. The screen shows your address (like `192.168.1.20`). Pick your character, and friends can join from then on, even mid-game.
+1. **Host:** choose **Online**, then **Host a game**. The screen shows your address (like `192.168.1.20`). Pick your soul, and friends can join from then on, even mid-game.
 2. **Friends:** choose **Online**, then **Join a game**, type the host's address and press Enter.
 3. Anyone can open the build menu and choose what the team builds, at any time. Online the game doesn't wait while the menu is open.
 
@@ -353,7 +353,7 @@ One player:
 
 | Key | Action |
 |---|---|
-| Left/Right, Enter / click | Pick a character |
+| Left/Right, Enter / click | Pick a soul |
 | WASD / arrows | Move |
 | Hold Space / J | Shoot slime the way you face |
 | Hold left mouse | Shoot slime at the mouse pointer |
@@ -367,7 +367,7 @@ Two players on one keyboard:
 
 | | Player 1 | Player 2 |
 |---|---|---|
-| Pick a character | A/D, then Space | Left/Right, then Enter |
+| Pick a soul | A/D, then Space | Left/Right, then Enter |
 | Move | WASD | Arrows |
 | Shoot slime | Hold Space (or hold left mouse to aim) | Hold Enter (or Right Ctrl / Numpad 0) |
 | Observe | E (or right-click) | Right Shift (or Numpad 1) |
@@ -384,7 +384,7 @@ Gamepads (any controller raylib recognises, such as Xbox, PlayStation or Switch 
 |---|---|
 | Move / choose | Left stick or d-pad |
 | Pick, start, continue | A (bottom face button) or Start |
-| Back / un-pick (character screen) | B |
+| Back / un-pick (soul screen) | B |
 | Shoot slime the way you face | Hold A, right bumper or right trigger |
 | Aim and shoot | Push the right stick |
 | Observe | Y (top face button) or left bumper |
@@ -401,7 +401,7 @@ Everyone:
 
 | Key | Action |
 |---|---|
-| Backspace | Back to "How many players?" (on the character screen) |
+| Backspace | Back to "How many players?" (on the soul screen) |
 | M | Toggle the large map |
 | N | Music on/off |
 | F11 | Fullscreen |
@@ -421,11 +421,11 @@ Everyone:
   moves its own player immediately (prediction, using the same `SimPredictMove` the host uses), then
   replays any inputs the host hasn't used yet on top of each snapshot and smooths out small differences.
 - `src/world.c`: procedural asteroid (noise), tiles (void, nebula, stardust, regolith, crystal, meteor), collision, fog of war, minimap, beacons
-- `src/characters.c`: playable characters and their stats
+- `src/characters.c`: the souls you can play and their stats
 - `src/spark.c`: how the particles look: glowing little creatures in the same style as the players, each with its own shape and colour (drawing only, not part of the rules)
 - `src/glow.c`: the eyes, arms, wisps and soft light the players and particles share (drawing only)
 - `src/ground.c`: how the terrain looks: the rounded coast and its cliffs, crystals, boulders, craters, beacons and built blocks (drawing only; what is solid is still up to `src/world.c`)
-- `src/ghost.c`: how the players look: glowing ghosts with big eyes, little arms and a wispy tail that streams behind them, each with its own colour and something to wear (drawing only, not part of the rules)
+- `src/ghost.c`: how the players look: glowing souls with big eyes, little arms and a wispy tail that streams behind them, each with its own colour and something to wear (drawing only, not part of the rules)
 - `src/keymap.c`: which keys do what for one player, Player 1 and Player 2, and which gamepad buttons do what, changed on the Controls screen and saved in `keys.cfg` (this computer only, not part of the rules)
 - `src/particles.c`: particle enemy types, stats and sprite textures
 - `src/slime.c`: slime colours and which particles each one is good at (part of the rules)

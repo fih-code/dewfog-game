@@ -1742,7 +1742,7 @@ static void UpdateDrawSelect(Game *g, int sw, int sh)
 
     BeginDrawing();
     DrawStarfield(sw, sh);
-    const char *title = duo ? "Choose your adventurers" : "Choose your adventurer";
+    const char *title = duo ? "Choose your souls" : "Choose your soul";
     DrawText(title, (sw - MeasureText(title, 40)) / 2, y0 - 80, 40, MIST);
 
     for (int i = 0; i < CHARACTER_COUNT; i++) {
