@@ -7,7 +7,7 @@ CFLAGS  += -Ivendor/raylib/include -I$(GEN)
 CFLAGS  += -ffp-contract=off
 LDLIBS  := vendor/raylib/lib/libraylib.a -lm -lpthread -ldl -lrt
 
-TOOLS := src/server.c src/verify.c
+TOOLS := src/server.c src/verify.c src/portraits.c
 SRC := $(filter-out $(TOOLS),$(wildcard src/*.c))
 OBJ := $(SRC:src/%.c=build/%.o)
 
@@ -15,13 +15,13 @@ game: $(OBJ)
 	$(CC) $(OBJ) -o $@ $(LDLIBS)
 
 # Dedicated server: no window or sound, for a computer nobody plays on (see README).
-SERVER_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o build/ghost.o build/keymap.o,$(OBJ)) build/server.o
+SERVER_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o build/ghost.o build/spark.o build/glow.o build/keymap.o,$(OBJ)) build/server.o
 dewfog-server: $(SERVER_OBJ)
 	$(CC) $(SERVER_OBJ) -o $@ $(LDLIBS)
 server: dewfog-server
 
 # Replay checker, for dewfog.com: dewfog-verify FILE...
-VERIFY_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o build/ghost.o build/keymap.o build/net.o,$(OBJ)) build/verify.o
+VERIFY_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o build/ghost.o build/spark.o build/glow.o build/keymap.o build/net.o,$(OBJ)) build/verify.o
 # A copy of every checker ever built is kept in checkers/, named by its rules, so
 # exports made before a rules change can still be checked (web/serve.py picks the right one).
 dewfog-verify: $(VERIFY_OBJ)
@@ -29,6 +29,13 @@ dewfog-verify: $(VERIFY_OBJ)
 	mkdir -p checkers
 	cp $@ checkers/dewfog-verify-$$(sed -n 's/.*0x\([0-9a-f]*\)u.*/\1/p' $(GEN)/rules.h)
 verify: dewfog-verify
+
+# Pictures of every particle and player, see-through background, for dewfog.com: build/art/*.png
+build/portraits: $(filter-out build/main.o,$(OBJ)) build/portraits.o
+	$(CC) $^ -o $@ $(LDLIBS)
+art: build/portraits
+	mkdir -p build/art
+	./build/portraits build/art
 
 # Local stats page: checks a folder of exports and shows what they add up to (see README).
 stats: dewfog-verify
@@ -71,4 +78,4 @@ run: game
 clean:
 	rm -rf build game dewfog-server dewfog-verify
 
-.PHONY: run clean server verify stats
+.PHONY: run clean server verify stats art

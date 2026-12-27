@@ -12,8 +12,9 @@ The colour scheme (near-black teal, mint glow, pale mist, a touch of magenta) is
     make clean
 
 raylib is vendored as a prebuilt static library in `vendor/raylib`, so no system packages are needed.
-Building also needs `python3` with Pillow: `particles.py` generates the particle sprites. Edit the pixel art in the script and `make` regenerates it.
-The players are glowing ghosts drawn with shapes in `src/ghost.c`, so they need no sprite files. (`set2.py` still builds the old character sprites, which nothing draws any more.)
+Building also needs `python3` with Pillow, for placeholder pictures the game paints over when it starts.
+The players and the particles are glowing creatures drawn with shapes, in `src/ghost.c` and `src/spark.c`, so they need no sprite files. (`set2.py` and `particles.py` still build the old pixel sprites, which you never see in the game any more.)
+`make art` saves a picture of every particle and player, with a see-through background, in `build/art` (it needs a screen).
 
 The background music is `intro_tune.mp3`, streamed on a loop. It is loaded from the same folder as `./game`; if it is missing the game simply runs silently.
 
@@ -381,6 +382,8 @@ Everyone:
   replays any inputs the host hasn't used yet on top of each snapshot and smooths out small differences.
 - `src/world.c`: procedural asteroid (noise), tiles (void, nebula, stardust, regolith, crystal, meteor), collision, fog of war, minimap, beacons
 - `src/characters.c`: playable characters and their stats
+- `src/spark.c`: how the particles look: glowing little creatures in the same style as the players, each with its own shape and colour (drawing only, not part of the rules)
+- `src/glow.c`: the eyes, arms, wisps and soft light the players and particles share (drawing only)
 - `src/ghost.c`: how the players look: glowing ghosts with big eyes, little arms and a wispy tail that streams behind them, each with its own colour and something to wear (drawing only, not part of the rules)
 - `src/keymap.c`: which keys do what for one player, Player 1 and Player 2, and which gamepad buttons do what, changed on the Controls screen and saved in `keys.cfg` (this computer only, not part of the rules)
 - `src/particles.c`: particle enemy types, stats and sprite textures

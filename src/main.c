@@ -11,6 +11,7 @@
 #include "replay.h"
 #include "space.h"
 #include "ghost.h"
+#include "spark.h"
 #include "keymap.h"
 #include <stdio.h>
 #include <sys/stat.h>
@@ -886,15 +887,11 @@ static void DrawShots(void)
         float wob = 1.0f + 0.15f * sinf(t * 30.0f + i);
         if (s->carry >= 0) {   /* a particle stuck in a big blob of goo */
             const ParticleDef *pd = &PARTICLES[s->carry];
-            Texture2D tex = ParticleTexture((ParticleType)s->carry);
             float r = (pd->radius + 7.0f + (sticky ? 2.0f : 0.0f)) * wob;
             DrawCircleV(s->pos, r + 1.5f, dark);
             DrawCircleV(s->pos, r, fill);
-            /* placed like EntityDraw does: 2x, hitbox centre on the blob */
-            DrawTexturePro(tex, (Rectangle){ 0, 0, (float)tex.width, (float)tex.height },
-                           (Rectangle){ roundf(s->pos.x - pd->anchorX * 2), roundf(s->pos.y + pd->radius - tex.height * 2),
-                                        tex.width * 2.0f, tex.height * 2.0f },
-                           (Vector2){ 0 }, 0, WHITE);
+            SparkDraw((ParticleType)s->carry, s->pos, SparkSize((ParticleType)s->carry), (Vector2){ 0.2f, 0.2f },
+                      (Vector2){ -0.4f, 0.1f }, t + i, true, WHITE, 1.0f);
             DrawCircleV(s->pos, r, ColorAlpha(fill, 0.35f));   /* goo over the top */
             DrawCircleV((Vector2){ s->pos.x - r * 0.45f, s->pos.y - r * 0.45f }, 2.5f, ColorAlpha(WHITE, 0.85f));
         } else {
@@ -2130,6 +2127,7 @@ int main(void)
     CharactersLoad();
     KeymapLoad();
     ParticlesLoad();
+    SparkLoadIcons();
     srand(seed ^ 0x9e3779b9u);
     worldSeed = seed;
 
@@ -2243,7 +2241,7 @@ int main(void)
             DrawEyes(g.cam, sw, sh);
             DrawBlocks(g.cam, sw, sh);
             DrawLinks();
-            for (int i = 0; i < MAX_ENEMIES; i++) EntityDraw(&sim.enemies[i]);
+            for (int i = 0; i < MAX_ENEMIES; i++) SparkDrawEnemy(i, &sim.enemies[i]);
             for (int i = 0; i < MAX_PLAYERS; i++) if (sim.players[i].active) GhostDrawPlayer(i, &sim.players[i].e);
             DrawBuildHints(&g);
             DrawPlayerTags(&g);
