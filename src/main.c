@@ -12,6 +12,8 @@
 #include "space.h"
 #include "ghost.h"
 #include "spark.h"
+#include "glow.h"
+#include "ground.h"
 #include "keymap.h"
 #include <stdio.h>
 #include <sys/stat.h>
@@ -932,8 +934,9 @@ static void DrawEyes(Camera2D cam, int sw, int sh)
         float bob = sinf(t * 2.2f + i) * 4.0f;
         Vector2 c = { e->pos.x, e->pos.y - 16 + bob };
         float pulse = 0.5f + 0.5f * sinf(t * 3.0f + i);
-        DrawCircleV(c, 26, ColorAlpha(OBSERVE_COL, 0.10f + 0.08f * pulse));
-        DrawCircleV(c, 18, ColorAlpha(OBSERVE_COL, 0.12f + 0.08f * pulse));
+        BeginBlendMode(BLEND_ADDITIVE);
+        GlowOval(c, 36, 36, ColorAlpha(OBSERVE_COL, 0.4f + 0.2f * pulse), ColorAlpha(OBSERVE_COL, 0));
+        BeginBlendMode(BLEND_ALPHA);
         float blink = fmodf(t + i * 0.7f, 4.0f) > 3.85f ? 0.1f : 1.0f;   /* blinks now and then */
         DrawEyeIcon(c, 13, blink, (Color){ 200, 90, 190, 255 }, sinf(t * 0.9f + i * 2.0f));
         for (int k = 0; k < 3; k++) {   /* sparkles circling it */
@@ -943,53 +946,19 @@ static void DrawEyes(Camera2D cam, int sw, int sh)
     }
 }
 
-/* One block, drawn with a lit top edge and a darker front face so it stands up a little. */
-static void DrawBlock(int kind, float x, float y, unsigned h, float alpha)
-{
-    const BlockDef *b = &BLOCKS[kind];
-    Color body = ColorAlpha(b->color, alpha), dark = ColorAlpha(b->dark, alpha);
-    DrawRectangle((int)x + 3, (int)y + 6, TILE, TILE, ColorAlpha(BLACK, 0.3f * alpha));   /* shadow */
-    DrawRectangle((int)x, (int)y, TILE, TILE, dark);
-    DrawRectangle((int)x, (int)y, TILE, TILE - 7, body);                                  /* top */
-    switch (kind) {
-    case BLOCK_ICE:     /* see-through ice: shine lines and a little crack */
-        DrawRectangle((int)x, (int)y, TILE, TILE - 7, ColorAlpha(WHITE, 0.15f * alpha));
-        DrawLineEx((Vector2){ x + 5, y + 18 }, (Vector2){ x + 14, y + 5 }, 2, ColorAlpha(WHITE, 0.8f * alpha));
-        DrawLineEx((Vector2){ x + 11, y + 21 }, (Vector2){ x + 19, y + 10 }, 1, ColorAlpha(WHITE, 0.6f * alpha));
-        if (h % 3 == 0) DrawLineEx((Vector2){ x + 22, y + 6 }, (Vector2){ x + 26, y + 15 }, 1, ColorAlpha(b->dark, 0.6f * alpha));
-        break;
-    case BLOCK_STONE: { /* stone bricks: two rows, offset like a real wall */
-        Color mortar = ColorAlpha(b->dark, 0.9f * alpha);
-        DrawRectangle((int)x, (int)y + 12, TILE, 1, mortar);
-        DrawRectangle((int)x + 15, (int)y, 1, 12, mortar);
-        DrawRectangle((int)x + 7, (int)y + 12, 1, TILE - 19, mortar);
-        DrawRectangle((int)x + 23, (int)y + 12, 1, TILE - 19, mortar);
-        DrawRectangle((int)x, (int)y, TILE, 2, ColorAlpha(WHITE, 0.25f * alpha));
-        if (h % 4 == 0) DrawCircle((int)x + 6 + h % 18, (int)y + 5, 1.5f, ColorAlpha(b->dark, alpha));
-    } break;
-    default: {          /* hedge: a leafy bush, sometimes with a flower */
-        for (int k = 0; k < 6; k++) {
-            unsigned q = h * 31u + k * 7u;
-            float lx = x + 5 + q % 22, ly = y + 4 + (q >> 5) % 16;
-            DrawCircleV((Vector2){ lx, ly }, 5.0f, ColorAlpha(k % 2 ? b->dark : (Color){ 110, 200, 100, 255 }, alpha));
-        }
-        if (h % 3 == 0) {
-            float fx = x + 8 + h % 16, fy = y + 8 + (h >> 4) % 8;
-            DrawCircleV((Vector2){ fx, fy }, 2.5f, ColorAlpha((Color){ 250, 230, 120, 255 }, alpha));
-            DrawCircleV((Vector2){ fx, fy }, 1.0f, ColorAlpha((Color){ 230, 120, 80, 255 }, alpha));
-        }
-    } break;
-    }
-}
-
 static void DrawBlocks(Camera2D cam, int sw, int sh)
 {
     Vector2 tl = GetScreenToWorld2D((Vector2){ 0, 0 }, cam), br = GetScreenToWorld2D((Vector2){ (float)sw, (float)sh }, cam);
+    for (int i = 0; i < world.blockCount; i++) {   /* all the shadows first, so walls join up */
+        Vector2 at = { world.blocks[i].tx * TILE + 18.0f, world.blocks[i].ty * TILE + 28.0f };
+        if (at.x < tl.x - TILE || at.x > br.x + TILE || at.y < tl.y - TILE || at.y > br.y + TILE) continue;
+        GlowOval(at, 26, 13, (Color){ 0, 0, 0, 150 }, BLANK);
+    }
     for (int i = 0; i < world.blockCount; i++) {
         const Block *b = &world.blocks[i];
         float x = b->tx * (float)TILE, y = b->ty * (float)TILE;
         if (x < tl.x - TILE || x > br.x || y < tl.y - TILE || y > br.y) continue;
-        DrawBlock(b->kind, x, y, (unsigned)(b->tx * 73856093) ^ (unsigned)(b->ty * 19349663), 1.0f);
+        GroundDrawBlock(b->kind, x, y, (unsigned)(b->tx * 73856093) ^ (unsigned)(b->ty * 19349663), 1.0f);
     }
 }
 
@@ -1009,7 +978,7 @@ static void DrawBuildHints(const Game *g)
             DrawRectangleLinesEx((Rectangle){ x - 2, y - 2, TILE + 4, TILE + 4 }, 2, ColorAlpha(MIST, 0.7f * a));
             continue;
         }
-        DrawBlock(p->buildKind, x, y, 1, 0.35f * a);
+        GroundDrawBlock(p->buildKind, x, y, 1, 0.35f * a);
         float pulse = 0.5f + 0.5f * sinf(t * 6.0f);
         DrawRectangleLinesEx((Rectangle){ x, y, TILE, TILE }, 2, ColorAlpha(BLOCKS[p->buildKind].color, (0.5f + 0.4f * pulse) * a));
     }
@@ -1058,10 +1027,22 @@ static void DrawPools(Camera2D cam, int sw, int sh)
         const SlimeDef *sd = &SLIMES[p->kind];
         float breathe = 1.0f + 0.04f * sinf(t * 2.0f + i);
         float rx = 22 * breathe, ry = 12 * breathe;
-        DrawEllipse((int)p->pos.x, (int)p->pos.y + 2, rx + 3, ry + 3, (Color){ 0, 0, 0, 70 });
-        DrawEllipse((int)p->pos.x, (int)p->pos.y, rx + 2, ry + 2, sd->dark);
-        DrawEllipse((int)p->pos.x, (int)p->pos.y, rx, ry, sd->color);
-        DrawEllipse((int)p->pos.x - 4, (int)p->pos.y - 3, rx * 0.55f, ry * 0.4f, ColorAlpha(WHITE, 0.25f));
+        Color lite = GlowMix(sd->color, WHITE, 0.45f);
+        BeginBlendMode(BLEND_ADDITIVE);
+        GlowOval(p->pos, 58, 38, ColorAlpha(sd->color, 0.26f + 0.05f * sinf(t * 2.0f + i)), ColorAlpha(sd->color, 0));
+        BeginBlendMode(BLEND_ALPHA);
+        for (int k = 0; k < 11; k++) {   /* a ring of pebbles around it */
+            float a = k * (2 * PI / 11) + i, r = 3.2f + (k * 7 + i) % 3 * 0.8f;
+            Vector2 c = { p->pos.x + cosf(a) * 28, p->pos.y + sinf(a) * 17 + 1 };
+            GlowOval((Vector2){ c.x + 1, c.y + 2 }, r + 2, r + 1, (Color){ 0, 0, 0, 90 }, BLANK);
+            GlowOval(c, r + 1, r * 0.8f + 1, (Color){ 14, 24, 30, 255 }, (Color){ 14, 24, 30, 255 });
+            GlowOval(c, r, r * 0.8f, (Color){ 104, 130, 136, 255 }, (Color){ 58, 80, 88, 255 });
+        }
+        GlowOval(p->pos, rx + 2.5f, ry + 2.5f, sd->dark, sd->dark);
+        GlowOval(p->pos, rx, ry, lite, sd->color);
+        float slosh = fmodf(t * 0.35f + i * 0.4f, 1.0f);   /* a slow ripple */
+        DrawEllipseLines((int)p->pos.x, (int)p->pos.y, rx * slosh, ry * slosh, ColorAlpha(WHITE, 0.45f * (1 - slosh)));
+        GlowOval((Vector2){ p->pos.x - 8, p->pos.y - 5 }, 7, 2.6f, ColorAlpha(WHITE, 0.75f), ColorAlpha(WHITE, 0.35f));
         for (int k = 0; k < 3; k++) {   /* bubbles grow and pop */
             float life = fmodf(t * 0.8f + k * 0.33f + i * 0.17f, 1.0f);
             float bx = p->pos.x + sinf(i * 3.1f + k * 2.3f) * rx * 0.55f;
@@ -2128,6 +2109,7 @@ int main(void)
     KeymapLoad();
     ParticlesLoad();
     SparkLoadIcons();
+    GroundLoad();
     srand(seed ^ 0x9e3779b9u);
     worldSeed = seed;
 
@@ -2233,10 +2215,12 @@ int main(void)
         g.cam.target = Vector2Lerp(g.cam.target, mid, follow);
         g.cam.zoom = Lerp(g.cam.zoom, zoom, 1.0f - powf(0.02f, dt));
 
+        GroundPrepare(&world, g.cam, sw, sh);
         BeginDrawing();
-        SpaceDraw(g.cam.target, g.cam.zoom, sw, sh);
+        ClearBackground(BLACK);
+        if (GroundShowsSpace(&world, g.cam, sw, sh)) SpaceDraw(g.cam.target, g.cam.zoom, sw, sh);
         BeginMode2D(g.cam);
-            WorldDraw(&world, g.cam, sw, sh);
+            GroundDraw(&world, g.cam, sw, sh);
             DrawPools(g.cam, sw, sh);
             DrawEyes(g.cam, sw, sh);
             DrawBlocks(g.cam, sw, sh);
@@ -2262,6 +2246,7 @@ int main(void)
     if (haveMusic) UnloadMusicStream(music);
     SfxUnload();
     CloseAudioDevice();
+    GroundUnload();
     ParticlesUnload();
     CharactersUnload();
     WorldUnloadGraphics(&world);
