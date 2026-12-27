@@ -15,13 +15,13 @@ game: $(OBJ)
 	$(CC) $(OBJ) -o $@ $(LDLIBS)
 
 # Dedicated server: no window or sound, for a computer nobody plays on (see README).
-SERVER_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o build/ghost.o build/spark.o build/glow.o build/keymap.o,$(OBJ)) build/server.o
+SERVER_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o build/ghost.o build/spark.o build/glow.o build/keymap.o build/menu.o,$(OBJ)) build/server.o
 dewfog-server: $(SERVER_OBJ)
 	$(CC) $(SERVER_OBJ) -o $@ $(LDLIBS)
 server: dewfog-server
 
 # Replay checker, for dewfog.com: dewfog-verify FILE...
-VERIFY_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o build/ghost.o build/spark.o build/glow.o build/keymap.o build/net.o,$(OBJ)) build/verify.o
+VERIFY_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o build/ghost.o build/spark.o build/glow.o build/keymap.o build/menu.o build/net.o,$(OBJ)) build/verify.o
 # A copy of every checker ever built is kept in checkers/, named by its rules, so
 # exports made before a rules change can still be checked (web/serve.py picks the right one).
 dewfog-verify: $(VERIFY_OBJ)
@@ -45,7 +45,7 @@ stats: dewfog-verify
 # replay is only ever checked by a build with exactly the same rules.
 RULES_SRC := $(addprefix src/,sim.c sim.h entity.c entity.h world.c world.h chemistry.c chemistry.h \
                characters.c characters.h particles.c particles.h dmath.c dmath.h replay.c replay.h \
-               slime.c slime.h build.c build.h)
+               slime.c slime.h build.c build.h supply.c supply.h)
 $(GEN)/rules.h: $(RULES_SRC)
 	mkdir -p $(GEN)
 	printf '#define DEWFOG_RULES 0x%su\n' $$(cat $(RULES_SRC) | sha256sum | cut -c1-8) > $@

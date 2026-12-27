@@ -4,7 +4,7 @@
 /* Recording games so their atoms and molecules can be proven.
  *
  * While a game is played, the sim writes down everything that changes it: who joined
- * or left, which molecule was started, and every player's input on every step. Those
+ * or left, and every player's input on every step. Those
  * plus the world number are enough to play the whole game again and get exactly the
  * same result, because the rules are deterministic (see dmath.h).
  *
@@ -57,7 +57,6 @@ void ReplayFree(Replay *r);
 /* Called by the sim itself. */
 void ReplayRecAdd(Replay *r, int slot, int character);
 void ReplayRecRemove(Replay *r, int slot);
-void ReplayRecStart(Replay *r, int molecule);
 void ReplayRecBring(Replay *r, unsigned long long gameId, const int molecules[MOLECULE_COUNT]);
 void ReplayRecStep(Replay *r, const Sim *s, const PackedInput in[MAX_PLAYERS], unsigned short dtq);
 
@@ -72,11 +71,11 @@ typedef struct {
     unsigned long long gameId;   /* same game = same id, however much of it was saved */
     int streamLen;
     int players;             /* most players at once */
-    float seconds;           /* time spent building */
+    float seconds;           /* time played */
     int molecules[MOLECULE_COUNT];
     int atoms[ELEMENT_COUNT];
     int blocks[BLOCK_KINDS];  /* blocks still standing when it was saved */
-    int used[MOLECULE_COUNT];  /* molecules turned into blocks */
+    int used[MOLECULE_COUNT];  /* molecules turned into blocks and supplies, minus what the reactions gave back (so it can be below 0) */
     Brought brought[MAX_BRING];   /* molecules taken from saved games */
     int broughtCount;
 } ReplayInfo;

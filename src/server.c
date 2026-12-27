@@ -3,9 +3,8 @@
  * Friends join it from the game's Online -> Join screen, exactly like joining a
  * friend who is hosting.
  *
- * With no host player to choose, the server picks the next molecule itself: the
- * first one the team hasn't made yet, shown on everyone's screen for a few
- * seconds before building starts. While nobody is connected the game is paused.
+ * The players choose what to build themselves, at any time. While nobody is connected
+ * the game is paused.
  *
  * The whole game is recorded and saved to the exports folder after every atom and
  * molecule, as a .dewfog file for dewfog.com (see replay.h).
@@ -27,8 +26,6 @@
 #include <time.h>
 
 #define TICK          (1.0 / 60.0)   /* the game runs at 60 steps a second, like the client */
-#define SHOW_CHOICE   4.0f           /* seconds the next molecule is shown before building */
-#define CELEBRATE     8.0f           /* seconds to enjoy a finished molecule */
 
 static volatile sig_atomic_t quit;
 static void OnSignal(int sig) { (void)sig; quit = 1; }
@@ -61,16 +58,6 @@ static void Log(const char *fmt, ...)
     va_end(ap);
     printf("\n");
     fflush(stdout);
-}
-
-/* The first molecule not made yet; once all are made, just go round again. */
-static int NextMolecule(const Sim *s, int last)
-{
-    for (int k = 1; k <= MOLECULE_COUNT; k++) {
-        int m = (last + k) % MOLECULE_COUNT;
-        if (s->made[m] == 0) return m;
-    }
-    return (last + 1) % MOLECULE_COUNT;
 }
 
 static World world;
@@ -115,8 +102,6 @@ int main(int argc, char **argv)
     Log("Dewfog server running on port %d (world %u). Press Ctrl+C to stop.", port, seed);
     Log("Games are saved to %s", exportPath);
 
-    NetView view = { NET_VIEW_CHOOSING, NextMolecule(&sim, MOLECULE_COUNT - 1), 1 };
-    float timer = 0;
     int players = 0;
     double next = Now();
 
@@ -131,39 +116,23 @@ int main(int argc, char **argv)
         }
 
         if (players > 0) {
-            if (view.screen == NET_VIEW_CHOOSING) {
-                timer += dt;
-                if (timer >= SHOW_CHOICE) {
-                    SimStartMolecule(&sim, view.moleculeChoice);
-                    view.screen = NET_VIEW_PLAYING;
-                    timer = 0;
-                    Log("Building %s", MOLECULES[view.moleculeChoice].name);
-                }
-            } else {
-                PlayerInput inputs[MAX_PLAYERS] = { 0 };
-                NetHostInputs(inputs);
-                SimStep(&sim, inputs, dt);
-                NetHostQueueEvents(&sim);
-                bool made = false;
-                for (int e = 0; e < sim.eventCount; e++)
-                    made |= sim.events[e].type == EV_ATOM || sim.events[e].type == EV_MOLECULE;
-                if (made) {   /* save after every atom and molecule */
-                    mkdir(exportDir, 0755);
-                    if (!ReplaySave(&rec, &sim, exportPath)) Log("Could not save %s", exportPath);
-                }
-                if (sim.lab.done) {
-                    if (timer == 0) Log("Made %s! Collection %d/%d", MOLECULES[sim.lab.molecule].name,
-                                        SimCollectionCount(&sim), MOLECULE_COUNT);
-                    timer += dt;
-                    if (timer >= CELEBRATE) {
-                        view.screen = NET_VIEW_CHOOSING;
-                        view.moleculeChoice = NextMolecule(&sim, sim.lab.molecule);
-                        timer = 0;
-                    }
-                }
+            PlayerInput inputs[MAX_PLAYERS] = { 0 };
+            NetHostInputs(inputs);
+            SimStep(&sim, inputs, dt);
+            NetHostQueueEvents(&sim);
+            bool made = false;
+            for (int e = 0; e < sim.eventCount; e++) {
+                const SimEvent *ev = &sim.events[e];
+                made |= ev->type == EV_ATOM || ev->type == EV_MOLECULE || ev->type == EV_SUPPLY;
+                if (ev->type == EV_MOLECULE)
+                    Log("Made %s! Collection %d/%d", MOLECULES[ev->a].name, ev->b, MOLECULE_COUNT);
+            }
+            if (made) {   /* save after every atom, molecule and supply */
+                mkdir(exportDir, 0755);
+                if (!ReplaySave(&rec, &sim, exportPath)) Log("Could not save %s", exportPath);
             }
         }
-        NetHostSend(&sim, &view, dt);
+        NetHostSend(&sim, dt);
 
         next += TICK;
         if (Now() - next > 0.25) next = Now();   /* fell far behind (paused?): don't race to catch up */

@@ -13,9 +13,11 @@ const SlimeDef SLIMES[SLIME_COUNT] = {
 
 int ParticleCharge(ParticleType t)
 {
-    if (t == P_PROTON)   return 1;
-    if (t == P_ELECTRON) return -1;
-    return 0;
+    switch (t) {   /* only the sign matters here (a quark's real charge is +2/3 or -1/3) */
+    case P_PROTON: case P_UP: case P_CHARM: case P_TOP: case P_W:                             return 1;
+    case P_ELECTRON: case P_MUON: case P_TAU: case P_DOWN: case P_STRANGE: case P_BOTTOM:     return -1;
+    default:                                                                                 return 0;
+    }
 }
 
 SlimeEffect SlimeEffectOn(SlimeKind k, ParticleType t)
@@ -24,7 +26,7 @@ SlimeEffect SlimeEffectOn(SlimeKind k, ParticleType t)
     switch (k) {
     case SLIME_PLUS:   return q < 0 ? SLIME_GOOD : q > 0 ? SLIME_REPELLED : SLIME_NORMAL;
     case SLIME_MINUS:  return q > 0 ? SLIME_GOOD : q < 0 ? SLIME_REPELLED : SLIME_NORMAL;
-    case SLIME_STICKY: return (t == P_NEUTRON || t == P_PHOTON || t == P_NEUTRINO) ? SLIME_GOOD : SLIME_NORMAL;
+    case SLIME_STICKY: return (t == P_NEUTRON || t == P_PHOTON || IsNeutrino(t) || t == P_Z || t == P_HIGGS) ? SLIME_GOOD : SLIME_NORMAL;
     default:           return SLIME_NORMAL;
     }
 }

@@ -37,6 +37,7 @@ typedef struct {
     float dashTimer;        /* photon: charge / dash cycle */
     Vector2 dashDir;
     float phase;            /* per-enemy animation offset */
+    float life;             /* seconds until it decays (0 = it lasts) */
 
     /* superposition: a "fuzzy" particle is in GHOSTS places at once until
        something bumps into one of them; then it settles on one spot at random */

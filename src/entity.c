@@ -26,7 +26,7 @@ Entity EnemyCreate(ParticleType type, Vector2 pos, unsigned *rng)
     return (Entity){ .kind = EN_ENEMY, .type = type, .alive = true, .pos = pos,
                      .facing = { 1, 0 }, .radius = d->radius, .speed = d->speed,
                      .hp = d->hp, .maxHp = d->hp, .damage = 1,
-                     .dashTimer = PHOTON_CYCLE, .phase = DRandInt(rng, 628) / 100.0f, .partner = -1 };
+                     .life = d->life, .dashTimer = PHOTON_CYCLE, .phase = DRandInt(rng, 628) / 100.0f, .partner = -1 };
 }
 
 static bool SolidFor(const World *w, float x, float y, bool particle)
@@ -45,7 +45,7 @@ static bool Blocked(const World *w, Vector2 p, float r) { return BlockedFor(w, p
 void EntityMove(Entity *e, const World *w, Vector2 delta)
 {
     /* neutrinos pass through everything; just keep them on the map */
-    if (e->kind == EN_ENEMY && e->type == P_NEUTRINO) {
+    if (e->kind == EN_ENEMY && IsNeutrino(e->type)) {
         e->pos = Vector2Clamp(Vector2Add(e->pos, delta), (Vector2){ 0, 0 },
                               (Vector2){ MAP_W * TILE, MAP_H * TILE });
         return;
@@ -154,7 +154,7 @@ void EnemyUpdate(Entity *e, const Entity *player, const World *w, float time, fl
             e->facing = toward;
         }
     } break;
-    case P_NEUTRINO:
+    case P_NEUTRINO: case P_NU_MU: case P_NU_TAU:
         /* wobbly drift */
         dir = Vector2Normalize(Vector2Add(toward, (Vector2){ DSin(t * 2.0f + e->phase) * 0.7f, 0 }));
         break;
@@ -199,7 +199,7 @@ static void DrawEnemy(const Entity *e, bool flash)
     switch (e->type) {
     case P_PROTON:
     case P_GLUON:    lift = roundf(fabsf(sinf(t * 7.0f)) * 4.0f); break;   /* hop */
-    case P_QUARK:    lift = roundf(fabsf(sinf(t * 9.0f)) * 2.0f); break;
+    case P_UP: case P_DOWN: lift = roundf(fabsf(sinf(t * 9.0f)) * 2.0f); break;
     case P_NEUTRINO: lift = roundf(4.0f + sinf(t * 2.5f) * 3.0f);        /* float, half see-through */
                      tint = ColorAlpha(WHITE, 0.75f + 0.15f * sinf(t * 3.0f)); break;
     case P_PHOTON:

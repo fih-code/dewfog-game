@@ -37,25 +37,34 @@ extern const MoleculeDef MOLECULES[MOLECULE_COUNT];
 
 /* ---------- the player's building progress ---------- */
 
+/* What the team is building: one of the atoms, or one of the molecules. It can be changed
+   at any time, and nothing collected is lost: parts and finished atoms stay in the lab. */
+#define PROJECT_COUNT (ELEMENT_COUNT + MOLECULE_COUNT)
+#define PROJECT_MOLECULE(m) (ELEMENT_COUNT + (m))
+
 typedef struct {
-    int molecule;
-    int built;                          /* atoms finished so far, in build order */
+    int project;                        /* 0..ELEMENT_COUNT-1: an atom; from there on: a molecule */
     int parts[PARTICLE_COUNT];          /* zapped particles waiting to be used */
-    bool done;
+    int atoms[ELEMENT_COUNT];           /* finished atoms waiting to be used */
 } Lab;
 
 typedef enum { LAB_NOTHING, LAB_ATOM, LAB_MOLECULE } LabEvent;
 
-void     LabStart(Lab *lab, int molecule);          /* keeps leftover parts */
+void     LabChoose(Lab *lab, int project);          /* keeps all parts and atoms */
+int      LabMolecule(const Lab *lab);               /* the molecule being built, -1 if it's an atom */
+int      LabAtom(const Lab *lab);                   /* the Element to make next, -1 if only light is missing */
+unsigned LabAtomsReady(const Lab *lab);             /* bit i: the molecule's atom i is in stock */
 int      LabNeed(const Lab *lab, ParticleType t);   /* how many more the current step needs */
 LabEvent LabTryBuild(Lab *lab);                     /* builds at most one thing per call */
-Element  LabCurrentAtom(const Lab *lab);            /* only valid while built < atomCount */
 void     MoleculeTotals(int molecule, int *p, int *n, int *e);
 
-/* built = how many atoms to draw solid; next = highlight atom index `built` */
-void DrawMolecule(int molecule, Vector2 centre, float atomR, int built, bool next);
-/* Same, also showing the electrons collected so far for the next atom as a fainter cloud. */
-void DrawMoleculeEx(int molecule, Vector2 centre, float atomR, int built, bool next, int nextElectrons);
-void DrawLabPanel(const Lab *lab, int quarks, Rectangle area);
+#define ALL_ATOMS (~0u)
+/* ready: bit i = draw atom i solid */
+void DrawMolecule(int molecule, Vector2 centre, float atomR, unsigned ready);
+/* Same, highlighting atom `next` (-1 = none) and showing the electrons collected for it as a fainter cloud. */
+void DrawMoleculeEx(int molecule, Vector2 centre, float atomR, unsigned ready, int next, int nextElectrons);
+/* One atom on its own, solid or (made = false) still to be built. */
+void DrawAtom(Element el, Vector2 centre, float r, bool made, int nextElectrons);
+void DrawLabPanel(const Lab *lab, Rectangle area);
 
 #endif

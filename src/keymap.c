@@ -7,30 +7,31 @@
 const char *glfwGetKeyName(int key, int scancode);
 
 const char *const ACTION_NAMES[ACT_COUNT] = {
-    "Move up", "Move down", "Move left", "Move right", "Zap (slime)", "Observe", "Place block", "Choose block",
+    "Move up", "Move down", "Move left", "Move right", "Zap (slime)", "Observe", "Place block", "Choose block", "Build menu",
 };
 const char *const LAYOUT_NAMES[LAYOUT_COUNT] = { "1 Player", "Player 1 of 2", "Player 2 of 2", "Gamepad" };
 
 static const int DEFAULTS[LAYOUT_COUNT][ACT_COUNT][KEY_SLOTS] = {
     [LAYOUT_SOLO] = {
         { KEY_W, KEY_UP, -1 }, { KEY_S, KEY_DOWN, -1 }, { KEY_A, KEY_LEFT, -1 }, { KEY_D, KEY_RIGHT, -1 },
-        { KEY_SPACE, KEY_J, -1 }, { KEY_E, KEY_K, -1 }, { KEY_F, KEY_L, -1 }, { KEY_Q, KEY_TAB, -1 },
+        { KEY_SPACE, KEY_J, -1 }, { KEY_E, KEY_K, -1 }, { KEY_F, KEY_L, -1 }, { KEY_Q, KEY_TAB, -1 }, { KEY_C, -1, -1 },
     },
     [LAYOUT_P1] = {
         { KEY_W, -1, -1 }, { KEY_S, -1, -1 }, { KEY_A, -1, -1 }, { KEY_D, -1, -1 },
-        { KEY_SPACE, -1, -1 }, { KEY_E, -1, -1 }, { KEY_F, -1, -1 }, { KEY_Q, -1, -1 },
+        { KEY_SPACE, -1, -1 }, { KEY_E, -1, -1 }, { KEY_F, -1, -1 }, { KEY_Q, -1, -1 }, { KEY_C, -1, -1 },
     },
     [LAYOUT_P2] = {
         { KEY_UP, -1, -1 }, { KEY_DOWN, -1, -1 }, { KEY_LEFT, -1, -1 }, { KEY_RIGHT, -1, -1 },
         { KEY_ENTER, KEY_RIGHT_CONTROL, KEY_KP_0 }, { KEY_RIGHT_SHIFT, KEY_KP_1, -1 },
-        { KEY_SLASH, KEY_KP_2, -1 }, { KEY_PERIOD, KEY_KP_3, -1 },
+        { KEY_SLASH, KEY_KP_2, -1 }, { KEY_PERIOD, KEY_KP_3, -1 }, { KEY_COMMA, KEY_KP_4, -1 },
     },
-    [LAYOUT_PAD] = {   /* gamepad buttons, Xbox names: d-pad to move, A/RB/RT zap, Y/LB observe, X place, B choose */
+    [LAYOUT_PAD] = {   /* gamepad buttons, Xbox names: d-pad to move, A/RB/RT zap, Y/LB observe, X place, B choose, Back menu */
         { GAMEPAD_BUTTON_LEFT_FACE_UP, -1, -1 }, { GAMEPAD_BUTTON_LEFT_FACE_DOWN, -1, -1 },
         { GAMEPAD_BUTTON_LEFT_FACE_LEFT, -1, -1 }, { GAMEPAD_BUTTON_LEFT_FACE_RIGHT, -1, -1 },
         { GAMEPAD_BUTTON_RIGHT_FACE_DOWN, GAMEPAD_BUTTON_RIGHT_TRIGGER_1, GAMEPAD_BUTTON_RIGHT_TRIGGER_2 },
         { GAMEPAD_BUTTON_RIGHT_FACE_UP, GAMEPAD_BUTTON_LEFT_TRIGGER_1, -1 },
         { GAMEPAD_BUTTON_RIGHT_FACE_LEFT, -1, -1 }, { GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, -1, -1 },
+        { GAMEPAD_BUTTON_MIDDLE_LEFT, -1, -1 },
     },
 };
 
@@ -42,12 +43,46 @@ void KeymapReset(KeyLayout l) { memcpy(keys[l], DEFAULTS[l], sizeof keys[l]); }
 
 bool KeymapIsDefault(KeyLayout l) { return memcmp(keys[l], DEFAULTS[l], sizeof keys[l]) == 0; }
 
+static bool Together(int l, int m);
+
+/* Is a key used by anything played at the same time, other than the build menu itself? */
+static bool Taken(int l, int key)
+{
+    for (int m = 0; m < LAYOUT_COUNT; m++)
+        for (int a = 0; a < ACT_COUNT && Together(l, m); a++)
+            for (int s = 0; s < KEY_SLOTS; s++)
+                if (keys[m][a][s] == key && !(m == l && a == ACT_MENU)) return true;
+    return false;
+}
+
+/* A keys.cfg from before the build menu may already use the menu's usual key for
+   something else: then the menu takes the first free one. */
+static void FreeMenuKeys(const bool had[LAYOUT_COUNT])
+{
+    static const int KEYS[] = { KEY_C, KEY_V, KEY_X, KEY_Z, KEY_B, KEY_G, KEY_T, KEY_Y, KEY_H, KEY_U, KEY_I, KEY_O, KEY_P, KEY_COMMA };
+    static const int BUTTONS[] = { GAMEPAD_BUTTON_MIDDLE_LEFT, GAMEPAD_BUTTON_LEFT_THUMB, GAMEPAD_BUTTON_RIGHT_THUMB,
+                                   GAMEPAD_BUTTON_LEFT_TRIGGER_2 };
+    for (int l = 0; l < LAYOUT_COUNT; l++) {
+        if (had[l]) continue;
+        int kept = 0;
+        for (int s = 0; s < KEY_SLOTS; s++) {
+            if (keys[l][ACT_MENU][s] >= 0 && Taken(l, keys[l][ACT_MENU][s])) keys[l][ACT_MENU][s] = -1;
+            kept += keys[l][ACT_MENU][s] >= 0;
+        }
+        const int *list = l == LAYOUT_PAD ? BUTTONS : KEYS;
+        int n = l == LAYOUT_PAD ? (int)(sizeof BUTTONS / sizeof *BUTTONS) : (int)(sizeof KEYS / sizeof *KEYS);
+        for (int i = 0; i < n && !kept; i++)
+            if (!Taken(l, list[i])) { keys[l][ACT_MENU][0] = list[i]; kept = 1; }
+    }
+}
+
 /* keys.cfg: one line per action, "layout action key key key", -1 for an empty slot. */
 void KeymapLoad(void)
 {
     for (int l = 0; l < LAYOUT_COUNT; l++) KeymapReset(l);
     FILE *f = fopen(CfgPath(), "r");
     if (!f) return;
+    bool had[LAYOUT_COUNT] = { false };   /* does the file set the build menu's key? */
     char line[128];
     while (fgets(line, sizeof line, f)) {
         int l, a, k[KEY_SLOTS];
@@ -60,9 +95,11 @@ void KeymapLoad(void)
             if (k[s] < -1 || bad) k[s] = -1;
             ok |= k[s] >= 0;
         }
+        if (ok && a == ACT_MENU) had[l] = true;
         if (ok) memcpy(keys[l][a], k, sizeof k);   /* an action is never left without a key */
     }
     fclose(f);
+    FreeMenuKeys(had);
 }
 
 bool KeymapSave(void)

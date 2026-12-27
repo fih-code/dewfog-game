@@ -18,6 +18,7 @@ typedef enum {
     ACT_OBSERVE,    /* freeze the particles around you */
     ACT_BUILD,      /* place a block, or pick one up */
     ACT_CYCLE,      /* choose the next kind of block */
+    ACT_MENU,       /* open the build menu: atoms, molecules and supplies */
     ACT_COUNT
 } KeyAction;
 

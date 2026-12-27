@@ -16,14 +16,6 @@
 
 #define NET_PORT 7777
 
-/* What the host is showing, so clients can follow along. */
-typedef enum { NET_VIEW_CHOOSING, NET_VIEW_PLAYING } NetViewScreen;
-typedef struct {
-    int screen;          /* NetViewScreen */
-    int moleculeChoice;  /* highlighted card while choosing */
-    int dedicated;       /* 1 = a dedicated server (src/server.c) picks, not a player */
-} NetView;
-
 /* ---------- host ---------- */
 
 bool NetHostStart(int port, unsigned worldSeed, char *err, int errLen);
@@ -35,7 +27,7 @@ void NetHostInputs(PlayerInput inputs[MAX_PLAYERS]);
 /* Call after every SimStep so no event is missed. */
 void NetHostQueueEvents(const Sim *s);
 /* Send a snapshot to everyone if it's time (about 30 per second). */
-void NetHostSend(const Sim *s, const NetView *view, float dt);
+void NetHostSend(const Sim *s, float dt);
 int  NetHostClientCount(void);
 /* This computer's network addresses, for friends to type in. Returns how many. */
 int  NetLocalAddresses(char out[][48], int max);
@@ -59,7 +51,6 @@ bool NetClientConnected(void);   /* welcomed by the host */
 NetClientResult NetClientPoll(Sim *s, char *err, int errLen);
 unsigned NetClientSeed(void);
 int      NetClientPlayer(void);  /* my index in sim.players */
-NetView  NetClientView(void);
 /* Send this frame's input and move our own player straight away (prediction).
    Snapshots later correct the guess smoothly if the host saw it differently. */
 void     NetClientSendInput(Sim *s, const PlayerInput *in, float dt);

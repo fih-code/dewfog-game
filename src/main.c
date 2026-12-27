@@ -13,6 +13,7 @@
 #include "ghost.h"
 #include "spark.h"
 #include "keymap.h"
+#include "menu.h"
 #include <stdio.h>
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -50,7 +51,6 @@ static Rectangle PlayArea(int sw, int sh)
 
 static World world;   /* large; keep off the stack */
 static Sim sim;
-static bool bringAtStart;   /* a new game began: take saved molecules once it's under way */
 static unsigned worldSeed;
 
 /* Every game played on this computer (offline or hosting) is recorded, and saved to
@@ -63,7 +63,7 @@ static float noticeTimer;
 
 enum { NET_OFF, NET_HOST, NET_CLIENT };
 
-typedef enum { SCREEN_MODE, SCREEN_ONLINE, SCREEN_SELECT, SCREEN_CONNECTING, SCREEN_MOLECULE, SCREEN_PLAY, SCREEN_LOST, SCREEN_CONTROLS } Screen;
+typedef enum { SCREEN_MODE, SCREEN_ONLINE, SCREEN_SELECT, SCREEN_CONNECTING, SCREEN_PLAY, SCREEN_LOST, SCREEN_CONTROLS } Screen;
 
 /* Which keys each player uses are in keymap.c, changed on the Controls screen. */
 
@@ -81,7 +81,11 @@ typedef struct {
     int character[LOCAL_MAX]; /* chosen / highlighted index into CHARACTERS */
     bool picked[LOCAL_MAX];   /* locked in on the character screen */
     int pid[LOCAL_MAX];       /* index in sim.players, -1 before joining */
-    int moleculeChoice;       /* highlighted card on the molecule screen */
+    BuildMenu menu;           /* choosing what to build, at any time in play */
+    int pick[LOCAL_MAX];      /* chosen in the menu, on its way to the sim */
+    bool holdFire[LOCAL_MAX]; /* the key that chose is still down: don't sling slime with it */
+    bool lowSaid[NEED_COUNT]; /* already warned that this is running low */
+    bool seenSupply[SUPPLY_COUNT], seenDecay, seenChange;   /* explained these yet */
     Camera2D cam;
     bool discovered[PARTICLE_COUNT];
     int discoveredCount;
@@ -96,8 +100,10 @@ typedef struct {
     float buildHint[MAX_PLAYERS]; /* per sim player: show where the next block goes, for a while */
     bool finale;        /* showing the all-five celebration */
     bool finaleShown;   /* only celebrate once */
+    float finaleTimer;
     float fireworkTimer;
-    float wonTimer;     /* how long the "you made it" box has been up */
+    int madeMolecule;   /* just finished: shown in a box for a moment, while play goes on */
+    float madeTimer;
     bool bigMap;
     char message[200];
     float messageTimer;
@@ -164,7 +170,6 @@ static const char *Who(const Game *g, int k)
     return g->players == 1 ? name : TextFormat("Player %d (%s)", k + 1, name);
 }
 
-static bool Won(void) { return sim.lab.done; }
 
 
 /* ---------- gamepads ----------
@@ -531,6 +536,29 @@ static void HandleDrops(Game *g)
     if (g->pid[0] >= 0) BringSaved(g);   /* in a game already: its molecules are ready to build with now */
 }
 
+/* "Air is running low! Press C and use an Air tank." */
+static void SayNeed(Game *g, int need)
+{
+    int best = -1;
+    for (int k = 0; k < SUPPLY_COUNT; k++)   /* one that can be made now, or else the simplest */
+        if (SUPPLIES[k].need == (Need)need && (best < 0 || (!SupplyPossible(&sim, best) && SupplyPossible(&sim, k)))) best = k;
+    const char *state = sim.need[need] > 0 ? TextFormat("%s is running low!", NEEDS[need].name) : NEEDS[need].empty;
+    const char *key = KeymapFirst(ShownLayout(g, 0), ACT_MENU);
+    ShowMessage(g, SupplyPossible(&sim, best) ? TextFormat("%s  Press %s and use a %s.", state, key, SUPPLIES[best].name)
+                                              : TextFormat("%s  A %s needs %s. Press %s to build them.", state, SUPPLIES[best].name, SupplyRecipe(best), key));
+    g->messageTimer = 6.0f;
+}
+
+static void CheckNeeds(Game *g)
+{
+    for (int k = 0; k < NEED_COUNT; k++) {
+        if (sim.need[k] > 0.5f) g->lowSaid[k] = false;
+        if (sim.need[k] >= NEED_LOW || g->lowSaid[k] || g->messageTimer > 0) continue;
+        g->lowSaid[k] = true;
+        SayNeed(g, k);
+    }
+}
+
 /* Turn what happened in the sim into effects, sounds and messages. */
 static void HandleEvents(Game *g)
 {
@@ -683,21 +711,75 @@ static void HandleEvents(Game *g)
             FxBurst(ev->pos, SLIME, 8, 100);
             int gift = ev->b;
             switch (ev->a) {
-            case P_QUARK:
-                if (gift >= 0) FxPopup(ev->pos, PARTICLES[gift].color, TextFormat("3 quarks = +1 %s!", PartName(gift)));
-                else           FxPopup(ev->pos, d->color, TextFormat("Quark %d/3", ev->c));
+            case P_UP: case P_DOWN:
+                if (gift >= 0) FxPopup(ev->pos, PARTICLES[gift].color, gift == P_PROTON ? "2 up + 1 down = a proton!" : "1 up + 2 down = a neutron!");
+                else           FxPopup(ev->pos, d->color, TextFormat("+1 %s", d->name));
+                break;
+            case P_STRANGE: case P_CHARM: case P_BOTTOM: case P_TOP:
+                FxPopup(ev->pos, d->color, TextFormat("+%d light, +1 up quark", ev->c));
+                break;
+            case P_MUON: case P_TAU:
+                FxPopup(ev->pos, d->color, TextFormat("+1 Electron, +%d light", ParticleDecaySteps((ParticleType)ev->a)));
                 break;
             case P_GLUON:
                 FxPopup(ev->pos, d->color, "+1 heart");
                 break;
-            case P_NEUTRINO:
+            case P_NEUTRINO: case P_NU_MU: case P_NU_TAU:
                 FxPopup(ev->pos, PARTICLES[gift].color, TextFormat("Lucky! +1 %s", PartName(gift)));
+                break;
+            case P_W:
+                FxPopup(ev->pos, d->color, !ev->c ? "+1 Electron" : gift == P_PROTON ? "Neutron -> proton + electron!" : "Proton -> neutron!");
+                break;
+            case P_Z:
+                FxPopup(ev->pos, d->color, TextFormat("+%d %s", ev->c, PartName(gift)));
+                break;
+            case P_HIGGS:
+                FxPopup(ev->pos, d->color, "All hearts back, +2 light!");
                 break;
             default:
                 FxPopup(ev->pos, d->color, TextFormat("+1 %s", PartName(ev->a)));
                 break;
             }
         } break;
+        case EV_DECAY: {
+            const ParticleDef *from = &PARTICLES[ev->a], *to = &PARTICLES[ev->b];
+            FxBurst(ev->pos, from->color, 14, 140);
+            FxBurst(ev->pos, to->color, 8, 90);
+            bool near = false;
+            for (int k = 0; k < g->players; k++) near |= Vector2Distance(ev->pos, Pl(g, k)->pos) < 330;
+            if (!near) break;
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y - 18 }, to->color, TextFormat("%s!", to->name));
+            bool *seen = IsNeutrino((ParticleType)ev->a) ? &g->seenChange : &g->seenDecay;
+            if (*seen || g->messageTimer > 0) break;
+            *seen = true;
+            ShowMessage(g, IsNeutrino((ParticleType)ev->a) ? "Neutrinos change kind while they fly. Real ones do that too!"
+                                                           : TextFormat("Heavy particles don't last: the %s turned into something lighter!", from->name));
+            g->messageTimer = 6.0f;
+        } break;
+        case EV_CHOOSE: {
+            int m = ev->a - ELEMENT_COUNT;
+            ShowMessage(g, m >= 0 ? TextFormat("Now building %s! You keep all your parts and atoms.", MOLECULES[m].name)
+                                  : TextFormat("Now building %s atoms! You keep all your parts and atoms.", ELEMENTS[ev->a].name));
+        } break;
+        case EV_SUPPLY: {
+            const SupplyDef *d = &SUPPLIES[ev->a];
+            const NeedDef *n = &NEEDS[d->need];
+            SfxRefill();
+            FxBurst(ev->pos, n->color, 40, 240);
+            FxPopup((Vector2){ ev->pos.x, ev->pos.y - 30 }, n->color, TextFormat("%s! +%d%% %s", d->name, (int)(d->fill * 100), n->name));
+            if (!g->seenSupply[ev->a]) { g->seenSupply[ev->a] = true; ShowMessage(g, d->blurb); g->messageTimer = 6.0f; }
+            SaveExport(g);
+        } break;
+        case EV_NO_SUPPLY:
+            if (!IsLocal(g, ev->player)) break;
+            SfxEmpty();
+            ShowMessage(g, TextFormat("To make a %s you need %s.", SUPPLIES[ev->a].name, SupplyRecipe(ev->a)));
+            g->messageTimer = 5.0f;
+            break;
+        case EV_HUNGER:
+            for (int k = 0; k < g->players; k++) FxPopup((Vector2){ Pl(g, k)->pos.x, Pl(g, k)->pos.y - 30 }, NEEDS[ev->a].color, NEEDS[ev->a].empty);
+            if (g->messageTimer <= 0) SayNeed(g, ev->a);
+            break;
         case EV_ATOM: {
             const ElementDef *el = &ELEMENTS[ev->a];
             ShowMessage(g, TextFormat("%s built %s %s atom!  (%s)", g->net ? "Your team" : g->players == 1 ? "You" : "You two",
@@ -709,9 +791,13 @@ static void HandleEvents(Game *g)
         case EV_MOLECULE:
             SaveExport(g);
             for (int k = 0; k < 5; k++) FxBurst(ev->pos, k % 2 ? SLIME : MINT, 50, 300 + k * 60);
+            g->madeMolecule = ev->a;
+            g->madeTimer = 4.5f;
+            g->messageTimer = 0;
             if (ev->b == MOLECULE_COUNT && !g->finaleShown) {
-                g->finale = true;
-                g->messageTimer = 0;
+                g->finaleShown = true;
+                g->finale = !g->net;   /* online the game doesn't wait for anyone, so there the box says it */
+                g->madeTimer = g->net ? 9.0f : 0;
                 SfxFanfare();
             }
             break;
@@ -743,8 +829,9 @@ static void CheckBuildIntro(Game *g)
     for (int m = 0; m < MOLECULE_COUNT; m++) {
         if (SimStock(&sim, m) <= 0) continue;
         g->seenBuildIntro = true;
-        ShowMessage(g, TextFormat("You have molecules to build with! Press %s to choose a block and %s to place it.",
-                                  KeymapFirst(ShownLayout(g, 0), ACT_CYCLE), KeymapFirst(ShownLayout(g, 0), ACT_BUILD)));
+        ShowMessage(g, TextFormat("You have molecules to build with! Press %s to choose a block and %s to place it, or %s for more.",
+                                  KeymapFirst(ShownLayout(g, 0), ACT_CYCLE), KeymapFirst(ShownLayout(g, 0), ACT_BUILD),
+                                  KeymapFirst(ShownLayout(g, 0), ACT_MENU)));
         g->messageTimer = 6.0f;
         ShowBuildHint(g, g->pid[0]);
         return;
@@ -1038,7 +1125,13 @@ static void DrawBuildPanel(const Game *g, Rectangle area)
                  sim.ready[k] > 0 ? MINT : ColorAlpha(MIST, 0.55f));
         y += 26;
     }
-    char stock[96] = "";
+    char stock[128] = "";
+    for (int e = 0; e < ELEMENT_COUNT; e++)
+        if (sim.lab.atoms[e] > 0) snprintf(stock + strlen(stock), sizeof stock - strlen(stock), "%s%d %s", stock[0] ? "  " : "", sim.lab.atoms[e], ELEMENTS[e].symbol);
+    DrawText("Atoms in stock:", (int)x, (int)y + 1, 12, ColorAlpha(MIST, 0.6f));
+    DrawText(stock[0] ? stock : "none", (int)x + 96, (int)y + 1, 12, stock[0] ? MIST : ColorAlpha(MIST, 0.5f));
+    stock[0] = 0;
+    y += 17;
     for (int m = 0; m < MOLECULE_COUNT; m++) {
         int n = SimStock(&sim, m);
         if (n > 0) snprintf(stock + strlen(stock), sizeof stock - strlen(stock), "%s%d %s", stock[0] ? "  " : "", n, MOLECULES[m].formula);
@@ -1147,8 +1240,8 @@ static const char *DuoHelp(KeyLayout l)
 {
     static char buf[2][128];
     char *b = buf[l == LAYOUT_P2];
-    snprintf(b, sizeof buf[0], "%s, %s, %s observe, %s/%s build", KeymapMoveName(l), KeymapFirst(l, ACT_ZAP),
-             KeymapFirst(l, ACT_OBSERVE), KeymapFirst(l, ACT_CYCLE), KeymapFirst(l, ACT_BUILD));
+    snprintf(b, sizeof buf[0], "%s, %s, %s observe, %s/%s block, %s menu", KeymapMoveName(l), KeymapFirst(l, ACT_ZAP),
+             KeymapFirst(l, ACT_OBSERVE), KeymapFirst(l, ACT_CYCLE), KeymapFirst(l, ACT_BUILD), KeymapFirst(l, ACT_MENU));
     return b;
 }
 
@@ -1181,15 +1274,18 @@ static void DrawHud(Game *g, int sw, int sh)
         int online = 0;
         for (int i = 0; i < MAX_PLAYERS; i++) online += sim.players[i].active;
         const char *who = TextFormat("%s:  %d player%s", g->net == NET_HOST ? "Hosting" : "Online", online, online == 1 ? "" : "s");
-        DrawText(who, 16, 44 + g->players * 26, 18, ColorAlpha(MINT, 0.75f));
+        DrawText(who, 16, 72 + g->players * 26, 18, ColorAlpha(MINT, 0.75f));
     }
+    NeedsDraw(&sim, 16, 44 + g->players * 26);
     if (g->bigMap) {
         float size = (float)(sh < sw ? sh : sw) - 80;
         WorldDrawMap(&world, dots, cols, nd, (Rectangle){ (sw - size) / 2, (sh - size) / 2, size, size });
     } else {
         WorldDrawMap(&world, dots, cols, nd, (Rectangle){ (float)sw - 176, 16, 160, 160 });
-        DrawLabPanel(&sim.lab, sim.quarks, (Rectangle){ (float)sw - 216, 190, 200, 250 });
-        DrawBuildPanel(g, (Rectangle){ (float)sw - 216, 448, 200, 148 });
+        DrawLabPanel(&sim.lab, (Rectangle){ (float)sw - 216, 190, 200, 250 });
+        const char *change = TextFormat("%s change", KeymapFirst(ShownLayout(g, 0), ACT_MENU));
+        DrawText(change, sw - 26 - MeasureText(change, 12), 198, 12, ColorAlpha(MIST, 0.6f));
+        DrawBuildPanel(g, (Rectangle){ (float)sw - 216, 448, 200, 165 });
     }
 
     bool anyOut = false;
@@ -1203,136 +1299,32 @@ static void DrawHud(Game *g, int sw, int sh)
         DrawText(g->message, (sw - w) / 2, sh / 3, fs, MIST);
     }
     const char *help = g->players == 1
-        ? (HasPad(g, 0) ? TextFormat("Stick move   %s: slime   %s: observe   %s/%s: choose/place block   M map   N music",
+        ? (HasPad(g, 0) ? TextFormat("Stick move   %s: slime   %s: observe   %s/%s: choose/place block   %s: build menu   M map",
                                      KeymapFirst(LAYOUT_PAD, ACT_ZAP), KeymapFirst(LAYOUT_PAD, ACT_OBSERVE),
-                                     KeymapFirst(LAYOUT_PAD, ACT_CYCLE), KeymapFirst(LAYOUT_PAD, ACT_BUILD))
-                        : TextFormat("%s move   %s/Click: slime   %s/Right-click: observe   %s/%s: choose/place block   M map   N music",
+                                     KeymapFirst(LAYOUT_PAD, ACT_CYCLE), KeymapFirst(LAYOUT_PAD, ACT_BUILD), KeymapFirst(LAYOUT_PAD, ACT_MENU))
+                        : TextFormat("%s move   %s/Click: slime   %s/Right-click: observe   %s/%s: choose/place block   %s: build menu   M map",
                                      KeymapMoveName(LAYOUT_SOLO), KeymapFirst(LAYOUT_SOLO, ACT_ZAP),
                                      KeymapFirst(LAYOUT_SOLO, ACT_OBSERVE), KeymapFirst(LAYOUT_SOLO, ACT_CYCLE),
-                                     KeymapFirst(LAYOUT_SOLO, ACT_BUILD)))
-        : TextFormat("P1: %s      P2: %s      M map   N music   F11 fullscreen",
+                                     KeymapFirst(LAYOUT_SOLO, ACT_BUILD), KeymapFirst(LAYOUT_SOLO, ACT_MENU)))
+        : TextFormat("P1: %s      P2: %s      M map",
                      HasPad(g, 0) ? "Gamepad 1" : DuoHelp(LAYOUT_P1), HasPad(g, 1) ? "Gamepad 2" : DuoHelp(LAYOUT_P2));
     DrawText(help, 16, sh - 28, 18, ColorAlpha(MINT, 0.6f));
 }
 
-static void StartMolecule(Game *g, int molecule)
+/* Everyone has picked a character: straight into play. */
+static void StartPlay(Game *g)
 {
-    if (g->pid[0] < 0) {
-        for (int k = 0; k < g->players; k++) g->pid[k] = SimAddPlayer(&sim, g->character[k]);
-        bringAtStart = true;
-        g->cam.target = Middle(g, NULL, NULL);
-        g->cam.offset = (Vector2){ GetScreenWidth() / 2.0f, GetScreenHeight() / 2.0f };
-    }
-    SimStartMolecule(&sim, molecule);
+    for (int k = 0; k < g->players; k++) g->pid[k] = SimAddPlayer(&sim, g->character[k]);
+    g->cam.target = Middle(g, NULL, NULL);
+    g->cam.offset = (Vector2){ GetScreenWidth() / 2.0f, GetScreenHeight() / 2.0f };
     g->screen = SCREEN_PLAY;
-    g->wonTimer = 0;
-    ShowMessage(g, TextFormat("Let's build %s!  Slime particles to collect their parts.", MOLECULES[molecule].name));
-    if (bringAtStart) { bringAtStart = false; BringSaved(g); }
+    ShowMessage(g, TextFormat("Slime particles to collect their parts!  Press %s any time to choose what to build.",
+                              KeymapFirst(ShownLayout(g, 0), ACT_MENU)));
+    g->messageTimer = 7.0f;
+    BringSaved(g);
 }
 
 static void DrawStarfield(int sw, int sh);
-
-/* The collection shelf: one slot per molecule, filled in once you've built it. */
-static void DrawShelf(int sw, int y)
-{
-    const int slotW = 130, n = SimCollectionCount(&sim);
-    int x0 = sw / 2 - MOLECULE_COUNT * slotW / 2;
-
-    const char *label = n == MOLECULE_COUNT ? "Your collection  5/5   Master Molecule Maker!"
-                                            : TextFormat("Your collection  %d/%d", n, MOLECULE_COUNT);
-    DrawText(label, (sw - MeasureText(label, 18)) / 2, y, 18, n == MOLECULE_COUNT ? MINT : ColorAlpha(MIST, 0.8f));
-
-    int plank = y + 90;
-    DrawRectangleRounded((Rectangle){ (float)x0 - 10, (float)plank, MOLECULE_COUNT * slotW + 20.0f, 7 }, 1, 4, ColorAlpha(MINT, 0.35f));
-    DrawRectangle(x0 - 10 + 8, plank + 7, 4, 10, ColorAlpha(MINT, 0.2f));                       /* brackets */
-    DrawRectangle(x0 + MOLECULE_COUNT * slotW + 10 - 12, plank + 7, 4, 10, ColorAlpha(MINT, 0.2f));
-
-    for (int i = 0; i < MOLECULE_COUNT; i++) {
-        Vector2 c = { x0 + i * slotW + slotW / 2.0f, plank - 34.0f };
-        if (sim.made[i]) {
-            DrawEllipse((int)c.x, plank - 2, 40, 6, ColorAlpha(MINT, 0.12f + 0.06f * sinf((float)GetTime() * 2 + i)));
-            DrawMolecule(i, c, 10, MOLECULES[i].atomCount, false);
-        } else {
-            DrawCircleLinesV(c, 18, ColorAlpha(MIST, 0.15f));
-            DrawText("?", (int)c.x - MeasureText("?", 24) / 2, (int)c.y - 12, 24, ColorAlpha(MIST, 0.25f));
-        }
-    }
-}
-
-static void UpdateDrawMoleculeSelect(Game *g, int sw, int sh)
-{
-    int *sel = &g->moleculeChoice;
-    const bool watching = g->net == NET_CLIENT;   /* the host chooses for everyone */
-    bool start = false;
-    if (watching) {
-        *sel = NetClientView().moleculeChoice % MOLECULE_COUNT;
-    } else {
-        if (IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D)) *sel = (*sel + 1) % MOLECULE_COUNT;
-        if (IsKeyPressed(KEY_LEFT)  || IsKeyPressed(KEY_A)) *sel = (*sel + MOLECULE_COUNT - 1) % MOLECULE_COUNT;
-        int nav = PadNav(g, -1);
-        if (nav) *sel = (*sel + MOLECULE_COUNT + nav) % MOLECULE_COUNT;
-        start = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE) || PadA(g, -1) || PadStart(g, -1);
-    }
-
-    const int cardW = 196, cardH = 250, gap = 14;
-    int total = MOLECULE_COUNT * cardW + (MOLECULE_COUNT - 1) * gap;
-    int x0 = (sw - total) / 2, y0 = sh / 2 - cardH / 2 - 50;
-    Vector2 mouse = GetMousePosition();
-
-    BeginDrawing();
-    DrawStarfield(sw, sh);
-    const char *title = watching ? (NetClientView().dedicated ? TextFormat("Up next: %s!", MOLECULES[g->moleculeChoice].name)
-                                                              : "The host is choosing what to build...")
-                      : g->players == 1 && !g->net ? "What will you build?" : "What will you build together?";
-    DrawText(title, (sw - MeasureText(title, 40)) / 2, y0 - 80, 40, MIST);
-
-    for (int i = 0; i < MOLECULE_COUNT; i++) {
-        const MoleculeDef *m = &MOLECULES[i];
-        Rectangle card = { (float)(x0 + i * (cardW + gap)), (float)y0, (float)cardW, (float)cardH };
-        if (!watching && CheckCollisionPointRec(mouse, card)) {
-            if (GetMouseDelta().x != 0 || GetMouseDelta().y != 0) *sel = i;
-            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { *sel = i; start = true; }
-        }
-        bool on = i == *sel;
-        DrawRectangleRounded(card, 0.08f, 6, on ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 255 });
-        DrawRectangleRoundedLinesEx(card, 0.08f, 6, on ? 3 : 1, on ? MINT : ColorAlpha(MINT, 0.2f));
-
-        float bob = on ? sinf((float)GetTime() * 3.0f) * 4.0f : 0.0f;
-        DrawMolecule(i, (Vector2){ card.x + cardW / 2.0f, card.y + 88 + bob }, 20, m->atomCount, false);
-        int cx = (int)(card.x + cardW / 2);
-        DrawText(m->name, cx - MeasureText(m->name, 22) / 2, (int)card.y + 168, 22, MIST);
-        DrawText(m->formula, cx - MeasureText(m->formula, 20) / 2, (int)card.y + 194, 20, MINT);
-        for (int k = 0; k < 3; k++)
-            DrawCircle(cx - 18 + k * 18, (int)card.y + 230, 5, k < m->difficulty ? MINT : ColorAlpha(MINT, 0.15f));
-        if (sim.made[i]) DrawText(TextFormat("made x%d", sim.made[i]), (int)card.x + 10, (int)card.y + 10, 16, MINT);
-    }
-
-    const MoleculeDef *m = &MOLECULES[*sel];
-    int p, n, e;
-    MoleculeTotals(*sel, &p, &n, &e);
-    int iy = y0 + cardH + 30;
-    const char *l1 = TextFormat("%s:  %s", m->name, m->blurb);
-    DrawText(l1, (sw - MeasureText(l1, 24)) / 2, iy, 24, MINT);
-    const char *l2 = TextFormat("You need %d protons, %d neutrons, %d electrons and %d light to join the atoms.",
-                                p, n, e, m->bondCount);
-    DrawText(l2, (sw - MeasureText(l2, 20)) / 2, iy + 36, 20, ColorAlpha(MIST, 0.85f));
-
-    DrawShelf(sw, iy + 80);
-
-    const char *hint = watching ? (NetClientView().dedicated ? "Get ready!  Building starts in a moment." : "Get ready!  The game starts when the host picks.")
-                     : HasPad(g, -1) ? "Left/Right to choose    Enter, A or click to start building"
-                                     : "Left/Right to choose    Enter or click to start building";
-    if (g->net == NET_HOST) {
-        int friends = NetHostClientCount();
-        const char *f = friends == 0 ? "Waiting for friends to join...  (they can also join later)"
-                                     : TextFormat("%d friend%s joined!", friends, friends == 1 ? "" : "s");
-        DrawText(f, (sw - MeasureText(f, 20)) / 2, y0 - 32, 20, friends ? MINT : ColorAlpha(MIST, 0.7f));
-    }
-    DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
-    EndDrawing();
-
-    if (start) StartMolecule(g, *sel);
-}
 
 static void DrawFinale(Game *g, int sw, int sh)
 {
@@ -1367,7 +1359,7 @@ static void DrawFinale(Game *g, int sw, int sh)
     for (int i = 0; i < MOLECULE_COUNT; i++) {
         float a = t * 0.35f + i * 2 * PI / MOLECULE_COUNT - PI / 2;
         Vector2 p = { c.x + cosf(a) * ring * 1.35f, c.y + sinf(a) * ring * 0.85f };
-        DrawMolecule(i, p, 14, MOLECULES[i].atomCount, false);
+        DrawMolecule(i, p, 14, ALL_ATOMS);
         const char *name = MOLECULES[i].name;
         DrawText(name, (int)p.x - MeasureText(name, 16) / 2, (int)p.y + 50, 16, ColorAlpha(MIST, 0.85f));
     }
@@ -1383,30 +1375,85 @@ static void DrawFinale(Game *g, int sw, int sh)
     const char *st = TextFormat("Zapped %d particles   Lit %d beacons   Explored %.1f%%",
                                 sim.zapped, sim.beaconsLit, WorldExploredPercent(&world));
     DrawText(st, (sw - MeasureText(st, 20)) / 2, sh - 84, 20, ColorAlpha(MIST, 0.8f));
-    const char *h = g->net == NET_CLIENT ? (NetClientView().dedicated ? "Something new is coming up..." : "Waiting for the host to carry on...")
-                  : HasPad(g, -1) ? "Press Enter or A to keep exploring" : "Press Enter to keep exploring";
+    const char *h = HasPad(g, -1) ? "Press Enter or A to keep exploring" : "Press Enter to keep exploring";
     DrawText(h, (sw - MeasureText(h, 20)) / 2, sh - 48, 20, ColorAlpha(MINT, 0.6f + 0.4f * sinf(t * 4)));
 }
 
-static void DrawWin(int sw, int sh, bool pad, bool client)
+/* "You made Water!": a box at the top for a moment, while play goes on. */
+static void DrawMade(const Game *g, int sw)
 {
-    const MoleculeDef *m = &MOLECULES[sim.lab.molecule];
-    DrawRectangle(0, 0, sw, sh, (Color){ 7, 13, 16, 170 });
-    Rectangle box = { sw / 2.0f - 300, sh / 2.0f - 190, 600, 380 };
-    DrawRectangleRounded(box, 0.08f, 8, (Color){ 12, 26, 30, 240 });
-    DrawRectangleRoundedLinesEx(box, 0.08f, 8, 3, MINT);
-    const char *t1 = TextFormat("You made %s!", m->name);
-    DrawText(t1, (sw - MeasureText(t1, 40)) / 2, (int)box.y + 26, 40, MIST);
-    DrawMolecule(sim.lab.molecule, (Vector2){ sw / 2.0f, box.y + 170 + sinf((float)GetTime() * 2.5f) * 6 },
-                 30, m->atomCount, false);
-    DrawText(m->formula, (sw - MeasureText(m->formula, 30)) / 2, (int)box.y + 262, 30, MINT);
-    DrawText(m->blurb, (sw - MeasureText(m->blurb, 20)) / 2, (int)box.y + 302, 20, ColorAlpha(MIST, 0.85f));
-    const char *col = TextFormat("Collection %d/%d", SimCollectionCount(&sim), MOLECULE_COUNT);
-    DrawText(col, (int)(box.x + box.width) - MeasureText(col, 16) - 16, (int)box.y + 12, 16, ColorAlpha(MINT, 0.7f));
-    if (!client && exportPath[0]) DrawText("Saved for dewfog.com", (int)box.x + 16, (int)box.y + 12, 16, ColorAlpha(MINT, 0.7f));
-    const char *h = client ? (NetClientView().dedicated ? "Something new is coming up..." : "Waiting for the host to pick what's next...")
-                  : pad ? "Press Enter or A to build something new" : "Press Enter to build something new";
-    DrawText(h, (sw - MeasureText(h, 20)) / 2, (int)box.y + 340, 20, ColorAlpha(MINT, 0.6f + 0.4f * sinf((float)GetTime() * 4)));
+    const MoleculeDef *m = &MOLECULES[g->madeMolecule];
+    bool all = g->net && SimCollectionCount(&sim) == MOLECULE_COUNT && g->finaleShown;
+    float a = fminf(1.0f, g->madeTimer * 2);
+    Rectangle box = { sw / 2.0f - 230, 128, 460, 118 };
+    DrawRectangleRounded(box, 0.15f, 8, ColorAlpha((Color){ 12, 26, 30, 255 }, 0.92f * a));
+    DrawRectangleRoundedLinesEx(box, 0.15f, 8, 2.5f, ColorAlpha(MINT, a));
+    if (a >= 1) DrawMolecule(g->madeMolecule, (Vector2){ box.x + 70, box.y + 58 + sinf((float)GetTime() * 2.5f) * 3 }, 13, ALL_ATOMS);
+    int x = (int)box.x + 142;
+    DrawText(all && g->madeTimer < 6 ? "Master Molecule Makers!" : TextFormat("You made %s!", m->name), x, (int)box.y + 16, 24, ColorAlpha(MIST, a));
+    DrawText(m->blurb, x, (int)box.y + 48, 15, ColorAlpha(MIST, 0.85f * a));
+    DrawText(TextFormat("%d in stock    Collection %d/%d", SimStock(&sim, g->madeMolecule), SimCollectionCount(&sim), MOLECULE_COUNT),
+             x, (int)box.y + 72, 15, ColorAlpha(MINT, a));
+    if (g->net != NET_CLIENT && exportPath[0]) DrawText("Saved for dewfog.com", x, (int)box.y + 94, 12, ColorAlpha(MINT, 0.6f * a));
+}
+
+/* ---------- the build menu ---------- */
+
+static void CloseMenu(Game *g)
+{
+    g->menu.open = false;
+    for (int k = 0; k < LOCAL_MAX; k++) g->holdFire[k] = true;
+}
+
+/* Open it, move around in it and choose. Offline the game waits meanwhile. */
+static void UpdateMenu(Game *g)
+{
+    for (int k = 0; k < g->players; k++) {
+        bool press = KeymapPressed(LayoutFor(g, k), ACT_MENU);
+        for (int i = 0; i < MAX_PADS; i++) press |= PadOwned(g, k, i) && PadmapPressed(i, ACT_MENU);
+        if (!press) continue;
+        if (!g->menu.open) { MenuOpen(&g->menu, &sim, k); return; }
+        if (g->menu.player == k) { CloseMenu(g); return; }
+    }
+    if (!g->menu.open) return;
+    int k = g->menu.player, dx = 0, dy = 0;
+    KeyLayout l = LayoutFor(g, k);
+    dx = KeymapPressed(l, ACT_RIGHT) - KeymapPressed(l, ACT_LEFT);
+    dy = KeymapPressed(l, ACT_DOWN) - KeymapPressed(l, ACT_UP);
+    for (int i = 0; i < MAX_PADS; i++) {
+        if (!PadOwned(g, k, i)) continue;
+        if (pads[i].navX) dx = pads[i].navX;
+        if (pads[i].navY) dy = pads[i].navY;
+    }
+    if (dx || dy) MenuMove(&g->menu, dx, dy);
+    if (IsKeyPressed(KEY_BACKSPACE) || PadB(g, k)) { CloseMenu(g); return; }
+    if (KeymapPressed(l, ACT_ZAP) || PadA(g, k) || (g->players == 1 && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)))) {
+        g->pick[k] = MenuPick(&g->menu);
+        CloseMenu(g);
+    }
+}
+
+/* What the menu adds to a player's input: their choice, and no slime from the key that made it. */
+static void MenuInput(Game *g, int k, PlayerInput *in)
+{
+    if (g->menu.open && g->menu.player == k) *in = (PlayerInput){ 0 };   /* online: stand still meanwhile */
+    if (!in->shoot) g->holdFire[k] = false;
+    if (g->holdFire[k]) { in->shoot = in->respawn = false; in->aim = (Vector2){ 0 }; }
+    in->pick = (unsigned char)g->pick[k];
+    g->pick[k] = 0;
+}
+
+static void DrawMenu(Game *g, int sw, int sh)
+{
+    int k = g->menu.player;
+    KeyLayout l = ShownLayout(g, k);
+    const char *hint = HasPad(g, k) ? TextFormat("Stick or d-pad: move    A: choose    B or %s: close", KeymapFirst(l, ACT_MENU))
+                     : TextFormat("%s: move    %s or click: choose    %s: close%s", KeymapMoveName(l), KeymapFirst(l, ACT_ZAP), KeymapFirst(l, ACT_MENU),
+                                  g->net ? "" : "    The game waits while you choose");
+    int pick = MenuDraw(&g->menu, &sim, sw, sh, hint);
+    if (!pick) return;
+    g->pick[k] = pick;
+    CloseMenu(g);
 }
 
 /* Menus: the same deep-space backdrop as in play, drifting slowly past. */
@@ -1634,7 +1681,7 @@ static void GoOnline(Game *g)
             g->screen = SCREEN_ONLINE;
             return;
         }
-        g->screen = SCREEN_MOLECULE;
+        StartPlay(g);
     } else {
         if (!NetClientConnect(g->address, g->character[0], g->netError, sizeof g->netError)) {
             g->net = NET_OFF;
@@ -1767,7 +1814,7 @@ static void UpdateDrawSelect(Game *g, int sw, int sh)
     for (int k = 0; k < g->players; k++) ready &= g->picked[k];
     if (ready) {
         if (g->net) GoOnline(g);
-        else g->screen = SCREEN_MOLECULE;
+        else StartPlay(g);
     }
 }
 
@@ -1820,8 +1867,7 @@ static void NetFrame(Game *g, float dt)
 {
     if (g->net == NET_HOST) {
         NetHostPoll(&sim);
-        NetView v = { g->screen == SCREEN_PLAY ? NET_VIEW_PLAYING : NET_VIEW_CHOOSING, g->moleculeChoice, 0 };
-        NetHostSend(&sim, &v, dt);
+        NetHostSend(&sim, dt);
         Roster(g);
         return;
     }
@@ -1855,16 +1901,12 @@ static void NetFrame(Game *g, float dt)
     if (!g->synced) return;
     Roster(g);
 
-    /* follow the host between choosing and playing */
-    NetView v = NetClientView();
-    if (v.screen == NET_VIEW_PLAYING && g->screen != SCREEN_PLAY) {
+    if (g->screen == SCREEN_CONNECTING) {   /* the first snapshot is here: we're in */
         g->screen = SCREEN_PLAY;
-        g->wonTimer = 0;
         g->cam.target = Pl(g, 0)->pos;
-        ShowMessage(g, TextFormat("Let's build %s!  Slime particles to collect their parts.", MOLECULES[sim.lab.molecule].name));
-    } else if (v.screen == NET_VIEW_CHOOSING && g->screen != SCREEN_MOLECULE) {
-        if (g->finale) { g->finale = false; g->finaleShown = true; }
-        g->screen = SCREEN_MOLECULE;
+        ShowMessage(g, TextFormat("Slime particles to collect their parts!  Press %s any time to choose what to build.",
+                                  KeymapFirst(ShownLayout(g, 0), ACT_MENU)));
+        g->messageTimer = 7.0f;
     }
 }
 
@@ -1909,7 +1951,7 @@ static void UpdateDrawControls(Game *g, int sw, int sh)
     if (ctl.noteTimer > 0) ctl.noteTimer -= dt;
 
     /* layout of the page */
-    const int labelW = 230, boxW = 160, boxH = 38, rowH = 45, gapX = 14;
+    const int labelW = 230, boxW = 160, boxH = 38, rowH = 41, gapX = 14;
     int tableW = labelW + KEY_SLOTS * (boxW + gapX);
     int x0 = (sw - tableW) / 2;
     int top = sh / 2 - (ACT_COUNT * rowH) / 2 + 4;
@@ -2161,7 +2203,6 @@ int main(void)
         if (g.screen == SCREEN_MODE)     { UpdateDrawMode(&g, sw, sh);           continue; }
         if (g.screen == SCREEN_ONLINE)   { UpdateDrawOnline(&g, sw, sh);         continue; }
         if (g.screen == SCREEN_SELECT)   { UpdateDrawSelect(&g, sw, sh);         continue; }
-        if (g.screen == SCREEN_MOLECULE) { UpdateDrawMoleculeSelect(&g, sw, sh); continue; }
         if (g.screen == SCREEN_CONTROLS) { UpdateDrawControls(&g, sw, sh);       continue; }
         if (g.screen == SCREEN_CONNECTING) {
             UpdateDrawWaiting(&g, sw, sh, TextFormat("Joining %s", g.address),
@@ -2186,23 +2227,28 @@ int main(void)
             continue;
         }
 
-        if (Won() && g.net != NET_CLIENT) {   /* online, the host decides when to move on */
-            g.wonTimer += dt;
-            /* a short pause first, so someone still holding Enter to shoot doesn't skip it */
-            if (g.wonTimer > 0.8f && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || PadA(&g, -1) || PadStart(&g, -1))) {
-                if (g.finale) { g.finale = false; g.finaleShown = true; }
-                g.screen = SCREEN_MOLECULE;
-                continue;
+        if (g.finale) {   /* a short pause first, so someone still holding Enter to shoot doesn't skip it */
+            g.finaleTimer += dt;
+            if (g.finaleTimer > 0.8f && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || PadA(&g, -1) || PadStart(&g, -1))) {
+                g.finale = false;
+                for (int k = 0; k < LOCAL_MAX; k++) g.holdFire[k] = true;
             }
-        }
+        } else UpdateMenu(&g);
+        if (g.madeTimer > 0) g.madeTimer -= dt;
+        bool paused = !g.net && (g.finale || g.menu.open);   /* online the game never waits */
 
         if (IsKeyPressed(KEY_M)) g.bigMap = !g.bigMap;
 
         PlayerInput inputs[MAX_PLAYERS] = { 0 };
-        for (int k = 0; k < g.players; k++) inputs[g.pid[k]] = ReadInput(&g, k, sw, sh);
+        for (int k = 0; k < g.players; k++) {
+            inputs[g.pid[k]] = ReadInput(&g, k, sw, sh);
+            if (!paused) MenuInput(&g, k, &inputs[g.pid[k]]);
+        }
         if (g.net == NET_CLIENT) {
             NetClientSendInput(&sim, &inputs[g.pid[0]], dt);   /* we move right away; the host has the final say */
             NetClientInterpolate(&sim, dt);
+        } else if (paused) {
+            sim.eventCount = 0;
         } else {
             NetHostInputs(inputs);   /* friends' input (does nothing offline) */
             SimStep(&sim, inputs, dt);
@@ -2211,8 +2257,9 @@ int main(void)
         HandleEvents(&g);
         for (int k = 0; k < g.players; k++)
             if (Pl(&g, k)->alive) WorldReveal(&world, Pl(&g, k)->pos, CHARACTERS[g.character[k]].reveal);
-        if (sim.building) CheckDiscoveries(&g);
-        if (sim.building) CheckBuildIntro(&g);
+        CheckDiscoveries(&g);
+        CheckNeeds(&g);
+        CheckBuildIntro(&g);
         for (int i = 0; i < MAX_PLAYERS; i++) if (g.buildHint[i] > 0) g.buildHint[i] -= dt;
         for (int k = 0; k < g.players; k++) if (inputs[g.pid[k]].respawn) g.messageTimer = 0;
         FxUpdate(dt);
@@ -2253,7 +2300,8 @@ int main(void)
         if (allOut) DrawRectangle(0, 0, sw, sh, (Color){ 90, 20, 70, 90 });
         DrawHud(&g, sw, sh);
         if (g.finale)   DrawFinale(&g, sw, sh);
-        else if (Won()) DrawWin(sw, sh, HasPad(&g, -1), g.net == NET_CLIENT);
+        else if (g.menu.open) DrawMenu(&g, sw, sh);
+        else if (g.madeTimer > 0) DrawMade(&g, sw);
         EndDrawing();
     }
 

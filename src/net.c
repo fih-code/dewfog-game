@@ -51,6 +51,7 @@ typedef struct {
     PlayerInput input;
     bool respawn;            /* latched until the sim uses it */
     bool observe, build, cycle;   /* likewise */
+    unsigned char pick;           /* likewise */
     InputMsg queue[INPUT_QUEUE];   /* inputs waiting to be used, one per sim step */
     int queued;
     unsigned appliedSeq;     /* newest input the sim has used, told back in snapshots */
@@ -134,12 +135,12 @@ typedef struct { unsigned magic, version, seed; int player; } Welcome;
 /* ---------- snapshots ---------- */
 
 typedef struct {
-    NetView view;
     float time;
     SimPlayer players[MAX_PLAYERS];
     Lab lab;
-    bool building;
-    int quarks, made[MOLECULE_COUNT], used[MOLECULE_COUNT], brought[MOLECULE_COUNT], ready[BLOCK_KINDS], zapped, beaconsLit;
+    float need[NEED_COUNT];
+    int supply[SUPPLY_COUNT];
+    int made[MOLECULE_COUNT], used[MOLECULE_COUNT], brought[MOLECULE_COUNT], ready[BLOCK_KINDS], zapped, beaconsLit;
     Vector2 spawn;
     unsigned shrinesFound;   /* bit per beacon */
     unsigned eyesGone;       /* bit per observer eye that is growing back */
@@ -250,6 +251,7 @@ static void HostHandle(Sim *s, Conn *c, int type, const unsigned char *data, int
         if (m.in.observe) c->observe = true;
         if (m.in.build) c->build = true;
         if (m.in.cycle) c->cycle = true;
+        if (m.in.pick) c->pick = m.in.pick;
         if (c->queued == INPUT_QUEUE) {   /* host running slower than the client: drop the oldest */
             memmove(c->queue, c->queue + 1, sizeof c->queue[0] * (INPUT_QUEUE - 1));
             c->queued--;
@@ -304,7 +306,9 @@ void NetHostInputs(PlayerInput inputs[MAX_PLAYERS])
         inputs[c->player].observe = c->observe;
         inputs[c->player].build = c->build;
         inputs[c->player].cycle = c->cycle;
+        inputs[c->player].pick = c->pick;
         c->observe = c->build = c->cycle = false;
+        c->pick = 0;
     }
 }
 
@@ -315,7 +319,7 @@ void NetHostQueueEvents(const Sim *s)
         host.queued[host.queuedCount++] = s->events[i];
 }
 
-void NetHostSend(const Sim *s, const NetView *view, float dt)
+void NetHostSend(const Sim *s, float dt)
 {
     if (!host.on) return;
     host.sendTimer -= dt;
@@ -325,9 +329,11 @@ void NetHostSend(const Sim *s, const NetView *view, float dt)
 
     static unsigned char buf[MAX_MSG];
     Writer w = { buf, 0, sizeof buf };
-    SnapHeader h = { .view = *view, .time = s->time, .lab = s->lab, .building = s->building, .quarks = s->quarks,
+    SnapHeader h = { .time = s->time, .lab = s->lab,
                      .zapped = s->zapped, .beaconsLit = s->beaconsLit, .spawn = s->spawn };
     memcpy(h.players, s->players, sizeof h.players);
+    memcpy(h.need, s->need, sizeof h.need);
+    memcpy(h.supply, s->supply, sizeof h.supply);
     memcpy(h.made, s->made, sizeof h.made);
     memcpy(h.used, s->used, sizeof h.used);
     memcpy(h.brought, s->brought, sizeof h.brought);
@@ -399,7 +405,6 @@ static struct {
     int character;
     unsigned seed;
     int player;
-    NetView view;
     /* interpolation: draw positions slide from `from` to `to` over one snapshot */
     Vector2 fromP[MAX_PLAYERS], toP[MAX_PLAYERS];
     Vector2 fromE[MAX_ENEMIES], toE[MAX_ENEMIES];
@@ -473,7 +478,6 @@ void NetClientStop(void)
 bool     NetClientConnected(void) { return cl.on && cl.welcomed; }
 unsigned NetClientSeed(void)      { return cl.seed; }
 int      NetClientPlayer(void)    { return cl.player; }
-NetView  NetClientView(void)      { return cl.view; }
 
 void NetClientSendInput(Sim *s, const PlayerInput *in, float dt)
 {
@@ -519,7 +523,6 @@ static void ApplySnapshot(Sim *s, const unsigned char *data, int len)
     for (int i = 0; i < MAX_ENEMIES; i++) cl.fromE[i] = s->enemies[i].pos;
     for (int i = 0; i < MAX_SHOTS; i++)   cl.fromS[i] = s->shots[i].pos;
 
-    cl.view = h.view;
     s->time = h.time;
     for (int i = 0; i < MAX_PLAYERS; i++) {
         bool wasHere = s->players[i].active && s->players[i].e.alive;
@@ -528,8 +531,8 @@ static void ApplySnapshot(Sim *s, const unsigned char *data, int len)
         if (!wasHere || Vector2Distance(cl.fromP[i], cl.toP[i]) > 200) cl.fromP[i] = cl.toP[i];   /* just arrived: no slide */
     }
     s->lab = h.lab;
-    s->building = h.building;
-    s->quarks = h.quarks;
+    memcpy(s->need, h.need, sizeof s->need);
+    memcpy(s->supply, h.supply, sizeof s->supply);
     memcpy(s->made, h.made, sizeof s->made);
     memcpy(s->used, h.used, sizeof s->used);
     memcpy(s->brought, h.brought, sizeof s->brought);

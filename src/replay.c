@@ -10,7 +10,6 @@
  * A stream of commands:
  *   0x01 slot character     a player joined (slot is where SimAddPlayer put them)
  *   0x02 slot               a player left
- *   0x03 molecule           started building a molecule
  *   0x04 id[8] n m[n x 4]   took molecules from saved game `id` (n = molecule kinds)
  *   0x80|T|mask ...         one step. Mask bit i: player i's input changed.
  *                           T = 0x40: the frame time changed by a little (1 signed byte follows)
@@ -21,14 +20,15 @@
  *                             bit 4     the aim turned a little: 1 signed byte follows
  *                             bit 5     the aim is new: u16 follows
  *                             bit 6     observe was pressed
- *                             bit 7     one more byte follows: bit 0 build, bit 1 cycle
+ *                             bit 7     one more byte follows: bit 0 build, bit 1 cycle,
+ *                                       bit 2 one more byte: what was chosen in the build menu
  * Anything that didn't change keeps its last value, so a quiet step is one byte and a
  * mouse-aiming step about four. */
 
-enum { OP_ADD = 0x01, OP_REMOVE = 0x02, OP_START = 0x03, OP_BRING = 0x04, OP_STEP = 0x80,
+enum { OP_ADD = 0x01, OP_REMOVE = 0x02, OP_BRING = 0x04, OP_STEP = 0x80,
        STEP_DT_SMALL = 0x40, STEP_DT_FULL = 0x20, STEP_SPARE = 0x10 };
 enum { CH_FLAGS = 0x07, CH_MOVE = 0x08, CH_AIM_SMALL = 0x10, CH_AIM_FULL = 0x20, CH_OBSERVE = 0x40, CH_EXT = 0x80 };
-enum { EXT_BUILD = 0x01, EXT_CYCLE = 0x02 };
+enum { EXT_BUILD = 0x01, EXT_CYCLE = 0x02, EXT_PICK = 0x04 };
 
 static const unsigned char MAGIC[8] = { 'D', 'E', 'W', 'F', 'O', 'G', 0x1a, 0x01 };
 #define FORMAT 3u   /* 2: also lists the blocks still standing; 3: and molecules used and brought */
@@ -74,7 +74,6 @@ void ReplayRecAdd(Replay *r, int slot, int character)
 }
 
 void ReplayRecRemove(Replay *r, int slot) { Put8(r, OP_REMOVE); Put8(r, slot); }
-void ReplayRecStart(Replay *r, int molecule) { Put8(r, OP_START); Put8(r, molecule); }
 
 static void Put32(Replay *r, unsigned v) { for (int i = 0; i < 4; i++) Put8(r, (int)(v >> (8 * i)) & 0xff); }
 
@@ -103,7 +102,7 @@ void ReplayLeftover(const ReplayInfo *info, int out[MOLECULE_COUNT])
 
 static bool SameInput(PackedInput a, PackedInput b)
 {
-    return a.mx == b.mx && a.my == b.my && a.aim == b.aim && a.flags == b.flags;
+    return a.mx == b.mx && a.my == b.my && a.aim == b.aim && a.flags == b.flags && a.pick == b.pick;
 }
 
 /* -2048..2047: the shortest way round from one aim angle to the next */
@@ -129,13 +128,14 @@ void ReplayRecStep(Replay *r, const Sim *s, const PackedInput in[MAX_PLAYERS], u
         const PackedInput *p = &in[i], *was = &r->last[i];
         int ch = p->flags & CH_FLAGS;
         if (p->flags & IN_OBSERVE) ch |= CH_OBSERVE;
-        int ext = ((p->flags & IN_BUILD) ? EXT_BUILD : 0) | ((p->flags & IN_CYCLE) ? EXT_CYCLE : 0);
+        int ext = ((p->flags & IN_BUILD) ? EXT_BUILD : 0) | ((p->flags & IN_CYCLE) ? EXT_CYCLE : 0) | (p->pick ? EXT_PICK : 0);
         if (ext) ch |= CH_EXT;
         if (p->mx != was->mx || p->my != was->my) ch |= CH_MOVE;
         int turn = AimTurn(was->aim, p->aim);
         if (turn != 0) ch |= (turn >= -128 && turn <= 127) ? CH_AIM_SMALL : CH_AIM_FULL;
         Put8(r, ch);
         if (ch & CH_EXT) Put8(r, ext);
+        if (ext & EXT_PICK) Put8(r, p->pick);
         if (ch & CH_MOVE) { Put8(r, p->mx); Put8(r, p->my); }
         if (ch & CH_AIM_SMALL) Put8(r, turn);
         if (ch & CH_AIM_FULL) { Put8(r, p->aim & 0xff); Put8(r, p->aim >> 8); }
@@ -356,10 +356,6 @@ bool ReplayVerifyMemory(const unsigned char *data, int len, ReplayInfo *out)
             unsigned slot = R8(&rd);
             if (rd.bad || slot >= MAX_PLAYERS || !s->players[slot].active) return Fail(out, "The recording is broken (leave).");
             SimRemovePlayer(s, (int)slot);
-        } else if (op == OP_START) {
-            unsigned m = R8(&rd);
-            if (rd.bad || m >= MOLECULE_COUNT) return Fail(out, "The recording is broken (molecule).");
-            SimStartMolecule(s, (int)m);
         } else if (op == OP_BRING) {   /* molecules taken from a saved game */
             unsigned lo = R32(&rd);
             unsigned hi = R32(&rd);
@@ -387,7 +383,10 @@ bool ReplayVerifyMemory(const unsigned char *data, int len, ReplayInfo *out)
                 unsigned ch = R8(&rd);
                 if ((ch & CH_AIM_SMALL) && (ch & CH_AIM_FULL)) return Fail(out, "The recording is broken (input).");
                 unsigned ext = (ch & CH_EXT) ? R8(&rd) : 0;
-                if (ext & ~(unsigned)(EXT_BUILD | EXT_CYCLE)) return Fail(out, "The recording is broken (input).");
+                if (ext & ~(unsigned)(EXT_BUILD | EXT_CYCLE | EXT_PICK)) return Fail(out, "The recording is broken (input).");
+                unsigned pick = (ext & EXT_PICK) ? R8(&rd) : 0;
+                if (pick >= PICK_COUNT || ((ext & EXT_PICK) && !pick)) return Fail(out, "The recording is broken (choice).");
+                cur[i].pick = (unsigned char)pick;
                 cur[i].flags = (unsigned char)((ch & CH_FLAGS) | ((ch & CH_OBSERVE) ? IN_OBSERVE : 0) |
                                                ((ext & EXT_BUILD) ? IN_BUILD : 0) | ((ext & EXT_CYCLE) ? IN_CYCLE : 0));
                 if (ch & CH_MOVE) { cur[i].mx = (signed char)R8(&rd); cur[i].my = (signed char)R8(&rd); }
@@ -399,7 +398,6 @@ bool ReplayVerifyMemory(const unsigned char *data, int len, ReplayInfo *out)
                 }
             }
             if (rd.bad) return Fail(out, "The recording is cut short.");
-            if (!s->building) return Fail(out, "The recording is broken (step while not building).");
             SimStepPacked(s, cur, dtq);
             seconds += DtUnpack(dtq);
         } else {

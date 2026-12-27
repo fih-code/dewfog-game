@@ -4,6 +4,7 @@
 #include "raymath.h"
 #include "dmath.h"
 #include "replay.h"
+#include "build.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,8 @@ void SimInit(Sim *s, World *w)
     memset(s, 0, sizeof *s);
     s->world = w;
     s->spawn = WorldFindSpawn(w);
+    LabChoose(&s->lab, PROJECT_MOLECULE(MOL_WATER));   /* something to start with; change it any time */
+    for (int k = 0; k < NEED_COUNT; k++) s->need[k] = 1.0f;
     s->rng = w->seed ^ 0x9e3779b9u;   /* the same world always gets the same dice */
 }
 
@@ -51,13 +54,6 @@ void SimRemovePlayer(Sim *s, int player)
     if (player < 0 || player >= MAX_PLAYERS || !s->players[player].active) return;
     s->players[player].active = false;
     if (s->rec) ReplayRecRemove(s->rec, player);
-}
-
-void SimStartMolecule(Sim *s, int molecule)
-{
-    LabStart(&s->lab, molecule);
-    s->building = true;
-    if (s->rec) ReplayRecStart(s->rec, molecule);
 }
 
 void SimBring(Sim *s, const int molecules[MOLECULE_COUNT])
@@ -95,7 +91,7 @@ static const Entity *NearestPlayer(const Sim *s, Vector2 pos, float *distOut)
 static ParticleType PickParticle(Sim *s, Tile t)
 {
     static const struct { Tile tile; ParticleType type; int weight; } TABLE[] = {
-        { T_REGOLITH, P_PROTON, 40 }, { T_REGOLITH, P_QUARK,   25 }, { T_REGOLITH, P_ELECTRON, 25 }, { T_REGOLITH, P_NEUTRINO, 10 },
+        { T_REGOLITH, P_PROTON, 40 }, { T_REGOLITH, P_UP,      25 }, { T_REGOLITH, P_ELECTRON, 25 }, { T_REGOLITH, P_NEUTRINO, 10 },
         { T_CRYSTAL,  P_GLUON,  45 }, { T_CRYSTAL,  P_NEUTRON, 45 }, { T_CRYSTAL,  P_NEUTRINO, 10 },
         { T_DUST,     P_PHOTON, 60 }, { T_DUST,     P_ELECTRON, 30 }, { T_DUST,    P_NEUTRINO, 10 },
     };
@@ -106,6 +102,30 @@ static ParticleType PickParticle(Sim *s, Tile t)
         roll -= TABLE[i].weight;
     }
     return P_PROTON;
+}
+
+/* Rare visitors, once the team has warmed up: the particles that only turn up in cosmic
+   rays, stars and big machines. The heavier, the rarer. */
+#define RARE_AFTER 5    /* particles zapped before they show up */
+#define RARE_CHANCE 16  /* percent of arrivals */
+static ParticleType PickRare(Sim *s)
+{
+    static const struct { ParticleType type; int weight; } TABLE[] = {
+        { P_STRANGE, 15 }, { P_CHARM, 12 }, { P_BOTTOM, 9 }, { P_TOP, 7 }, { P_MUON, 18 }, { P_TAU, 11 },
+        { P_W, 11 }, { P_Z, 10 }, { P_HIGGS, 7 },
+    };
+    int roll = DRandInt(&s->rng, 100);
+    for (size_t i = 0; i < sizeof TABLE / sizeof TABLE[0]; i++) {
+        if (roll < TABLE[i].weight) return TABLE[i].type;
+        roll -= TABLE[i].weight;
+    }
+    return P_MUON;
+}
+
+static ParticleType AnyNeutrino(Sim *s)
+{
+    static const ParticleType KINDS[3] = { P_NEUTRINO, P_NU_MU, P_NU_TAU };
+    return KINDS[DRandInt(&s->rng, 3)];
 }
 
 /* Once the team has warmed up, some electrons and photons arrive in superposition. */
@@ -218,13 +238,17 @@ static void SpawnParticles(Sim *s, float dt)
         int k = 0;
         for (int i = 0; i < 4; i++) if (LabNeed(&s->lab, PARTS[i]) > 0) need[k++] = PARTS[i];
         if (k > 0) type = need[DRandInt(&s->rng, k)];
+    } else if (s->zapped >= RARE_AFTER && DRandInt(&s->rng, 100) < RARE_CHANCE * 2) {   /* (half the time already went to parts) */
+        type = PickRare(s);
     }
+    if (type == P_NEUTRINO) type = AnyNeutrino(s);
     if (type == P_ELECTRON && s->zapped >= ENTANGLE_AFTER && DRandInt(&s->rng, 100) < 30 && SpawnPair(s, p)) {
         /* an entangled pair */
-    } else if (type == P_QUARK) {   /* quarks are confined: always a trio */
+    } else if (type == P_UP) {   /* light quarks are confined: always a trio, 2 up + 1 down or 1 up + 2 down */
+        bool proton = DRandInt(&s->rng, 2);
         for (int k = 0; k < 3; k++) {
             Vector2 q = Vector2Add(p, (Vector2){ DCos(k * 2.09f) * 22, DSin(k * 2.09f) * 22 });
-            if (!WorldSolidAt(s->world, q.x, q.y) && !WorldBlockAt(s->world, q.x, q.y)) SpawnOne(s, P_QUARK, q);
+            if (!WorldSolidAt(s->world, q.x, q.y) && !WorldBlockAt(s->world, q.x, q.y)) SpawnOne(s, k == 0 || (k == 1 && proton) ? P_UP : P_DOWN, q);
         }
     } else {
         SpawnOne(s, type, p);
@@ -233,60 +257,166 @@ static void SpawnParticles(Sim *s, float dt)
 
 /* ---------- zapping and building ---------- */
 
-/* The part the current step needs most (used by quarks and neutrinos). */
-static ParticleType MostNeeded(const Lab *lab, bool nucleusOnly)
+/* The part the current step needs most (used by neutrinos and entangled pairs). */
+static ParticleType MostNeeded(const Lab *lab)
 {
     ParticleType best = P_PROTON;
-    if (LabNeed(lab, P_NEUTRON) > LabNeed(lab, best)) best = P_NEUTRON;
-    if (!nucleusOnly) {
-        if (LabNeed(lab, P_ELECTRON) > LabNeed(lab, best)) best = P_ELECTRON;
-        if (LabNeed(lab, P_PHOTON)   > LabNeed(lab, best)) best = P_PHOTON;
-    }
+    if (LabNeed(lab, P_NEUTRON)  > LabNeed(lab, best)) best = P_NEUTRON;
+    if (LabNeed(lab, P_ELECTRON) > LabNeed(lab, best)) best = P_ELECTRON;
+    if (LabNeed(lab, P_PHOTON)   > LabNeed(lab, best)) best = P_PHOTON;
     return best;
+}
+
+/* Build everything the parts and atoms allow. */
+static void BuildAll(Sim *s, int owner)
+{
+    Vector2 pos = s->players[owner].e.pos;
+    for (;;) {
+        int atom = LabAtom(&s->lab), molecule = LabMolecule(&s->lab);
+        LabEvent ev = LabTryBuild(&s->lab);
+        if (ev == LAB_NOTHING) break;
+        if (ev == LAB_ATOM) {
+            s->atomsMade[atom]++;
+            Emit(s, EV_ATOM, owner, pos, atom, 0, 0);
+        } else {
+            s->made[molecule]++;
+            Emit(s, EV_MOLECULE, owner, pos, molecule, SimCollectionCount(s), 0);
+        }
+    }
+}
+
+/* A proton is 2 up quarks and 1 down, a neutron 1 up and 2 down. Returns what was made, or -1. */
+static int JoinQuarks(Lab *lab)
+{
+    int *u = &lab->parts[P_UP], *d = &lab->parts[P_DOWN];
+    if (*u >= 2 && *d >= 1) { *u -= 2; *d -= 1; lab->parts[P_PROTON]++;  return P_PROTON; }
+    if (*u >= 1 && *d >= 2) { *u -= 1; *d -= 2; lab->parts[P_NEUTRON]++; return P_NEUTRON; }
+    return -1;
 }
 
 /* A fetched particle arrives at `pos`: count it and build what we can. */
 static void Zap(Sim *s, ParticleType type, bool pairBonus, Vector2 pos, int owner)
 {
     Entity *p = &s->players[owner].e;
-    int gift = -1;
+    Lab *lab = &s->lab;
+    int gift = -1, count = 1;
     s->zapped++;
 
     switch (type) {
     case P_PROTON: case P_NEUTRON: case P_ELECTRON: case P_PHOTON:
         gift = type;
         break;
-    case P_QUARK:
-        if (++s->quarks >= 3) { s->quarks = 0; gift = MostNeeded(&s->lab, true); }
+    case P_UP: case P_DOWN:
+        lab->parts[type]++;
+        gift = JoinQuarks(lab);
+        count = 0;   /* already counted */
+        break;
+    case P_STRANGE: case P_CHARM: case P_BOTTOM: case P_TOP:
+        /* it tumbles down to an up quark, and every step lets out a spark of light */
+        gift = P_PHOTON;
+        count = ParticleDecaySteps(type);
+        lab->parts[P_UP]++;
+        JoinQuarks(lab);
+        break;
+    case P_MUON: case P_TAU:   /* an electron in the end, and light for the mass it loses */
+        gift = P_ELECTRON;
+        lab->parts[P_PHOTON] += ParticleDecaySteps(type);
         break;
     case P_GLUON:
-        if (p->hp < p->maxHp) p->hp++;
+        if (p->alive && p->hp < p->maxHp) p->hp++;
         break;
-    case P_NEUTRINO:
-        gift = MostNeeded(&s->lab, false);
+    case P_NEUTRINO: case P_NU_MU: case P_NU_TAU:
+        gift = MostNeeded(lab);
+        break;
+    case P_W:   /* changes a spare neutron into a proton (and an electron flies out), or a spare proton into a neutron */
+        if (LabNeed(lab, P_PROTON) > 0 && LabNeed(lab, P_NEUTRON) == 0 && lab->parts[P_NEUTRON] > 0) {
+            lab->parts[P_NEUTRON]--;
+            lab->parts[P_ELECTRON]++;
+            gift = P_PROTON;
+        } else if (LabNeed(lab, P_NEUTRON) > 0 && LabNeed(lab, P_PROTON) == 0 && lab->parts[P_PROTON] > 0) {
+            lab->parts[P_PROTON]--;
+            gift = P_NEUTRON;
+        } else {
+            gift = P_ELECTRON;   /* nothing to change: it decays */
+        }
+        break;
+    case P_Z:
+        gift = MostNeeded(lab);
+        count = 2;
+        break;
+    case P_HIGGS:   /* two flashes of light, which is how it was found; and it makes you strong */
+        gift = P_PHOTON;
+        count = 2;
+        if (p->alive) p->hp = p->maxHp;
         break;
     default: break;
     }
-    if (gift >= 0) s->lab.parts[gift]++;
-    Emit(s, EV_ZAP, owner, pos, type, gift, s->quarks);
+    if (gift >= 0) lab->parts[gift] += count;
+    Emit(s, EV_ZAP, owner, pos, type, gift, type == P_W ? gift != P_ELECTRON : count);
     if (pairBonus) {   /* both halves of an entangled pair: a bonus part */
-        int bonus = MostNeeded(&s->lab, false);
-        s->lab.parts[bonus]++;
+        int bonus = MostNeeded(lab);
+        lab->parts[bonus]++;
         Emit(s, EV_PAIR, owner, pos, bonus, 0, 0);
     }
+    BuildAll(s, owner);
+}
 
-    for (;;) {
-        LabEvent ev = LabTryBuild(&s->lab);
-        if (ev == LAB_NOTHING) break;
-        if (ev == LAB_ATOM) {
-            Element made = MOLECULES[s->lab.molecule].atoms[s->lab.built - 1];
-            s->atomsMade[made]++;
-            Emit(s, EV_ATOM, owner, p->pos, made, 0, 0);
-        } else {
-            s->made[s->lab.molecule]++;
-            s->building = false;
-            Emit(s, EV_MOLECULE, owner, p->pos, s->lab.molecule, SimCollectionCount(s), 0);
-        }
+/* ---------- choosing, and staying alive ---------- */
+
+/* Use one portion of a supply, making a new batch from stock if there's none ready. */
+static void UseSupply(Sim *s, int who, int kind)
+{
+    const SupplyDef *d = &SUPPLIES[kind];
+    Vector2 pos = s->players[who].e.pos;
+    bool batch = false;
+    if (s->supply[kind] == 0) {
+        bool ok = true;
+        for (int m = 0; m < MOLECULE_COUNT; m++) ok &= SimStock(s, m) >= d->molecules[m];
+        for (int e = 0; e < ELEMENT_COUNT; e++)  ok &= s->lab.atoms[e] >= d->atoms[e];
+        if (!ok) { Emit(s, EV_NO_SUPPLY, who, pos, kind, 0, 0); return; }
+        for (int m = 0; m < MOLECULE_COUNT; m++) s->used[m] += d->molecules[m] - d->gives[m];
+        for (int e = 0; e < ELEMENT_COUNT; e++)  s->lab.atoms[e] -= d->atoms[e];
+        s->supply[kind] = d->portions;
+        batch = true;
+    }
+    s->supply[kind]--;
+    s->need[d->need] += d->fill;
+    if (s->need[d->need] > 1.0f) s->need[d->need] = 1.0f;
+    Emit(s, EV_SUPPLY, who, pos, kind, batch, 0);
+}
+
+static void Pick(Sim *s, int who, int pick)
+{
+    if (pick <= 0 || pick >= PICK_COUNT) return;
+    if (pick >= PICK_SUPPLY(0)) { UseSupply(s, who, pick - PICK_SUPPLY(0)); return; }
+    int project = pick - PICK_PROJECT(0);
+    if (project == s->lab.project) return;
+    LabChoose(&s->lab, project);
+    Emit(s, EV_CHOOSE, who, s->players[who].e.pos, project, 0, 0);
+    BuildAll(s, who);   /* the parts may already be here */
+}
+
+/* The needs run down slowly. While one is empty, everybody loses a heart now and then. */
+static void UpdateNeeds(Sim *s, float dt)
+{
+    int empty = -1;
+    for (int k = 0; k < NEED_COUNT; k++) {
+        s->need[k] -= dt / (NEEDS[k].minutes * 60.0f);
+        if (s->need[k] > 0) continue;
+        s->need[k] = 0;
+        if (empty < 0) empty = k;
+    }
+    if (empty < 0) { s->hungerTimer = HUNGER_EVERY; return; }
+    s->hungerTimer -= dt;
+    if (s->hungerTimer > 0) return;
+    s->hungerTimer = HUNGER_EVERY;
+    Emit(s, EV_HUNGER, -1, s->spawn, empty, 0, 0);
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        Entity *p = &s->players[i].e;
+        if (!s->players[i].active || !p->alive) continue;
+        if (--p->hp > 0) continue;
+        p->alive = false;
+        Emit(s, EV_BUMPED_OUT, i, p->pos, 0, 0, 0);
     }
 }
 
@@ -558,7 +688,7 @@ static void UpdateShots(Sim *s, float dt)
         bool wall = WorldSolidAt(s->world, sh->pos.x, sh->pos.y);
         bool splat = wall;
         float reach = SLIME_RADIUS + (sh->kind == SLIME_STICKY ? 6 : 0);   /* sticky slime grabs from further */
-        for (int k = 0; k < MAX_ENEMIES && !splat && s->building; k++) {
+        for (int k = 0; k < MAX_ENEMIES && !splat; k++) {
             Entity *e = &s->enemies[k];
             if (!e->alive) continue;
             if (e->fuzzy) {
@@ -600,6 +730,25 @@ static void UpdateShots(Sim *s, float dt)
     }
 }
 
+/* Unstable particles turn into lighter ones by themselves; neutrinos change kind as they fly. */
+static void Decay(Sim *s, Entity *e)
+{
+    ParticleType from = e->type;
+    int to = IsNeutrino(from) ? (int)AnyNeutrino(s) : ParticleDecay(from);
+    if (to < 0) { e->life = 0; return; }
+    const ParticleDef *d = &PARTICLES[to];
+    e->type = (ParticleType)to;
+    e->hp = e->maxHp = d->hp;
+    e->radius = d->radius;
+    e->speed = d->speed;
+    e->life = d->life;
+    if (to != (int)from) Emit(s, EV_DECAY, -1, e->pos, from, to, 0);
+    if (from == P_HIGGS) {   /* it splits into two photons */
+        int other = SpawnOne(s, P_PHOTON, e->pos);
+        if (other >= 0) s->enemies[other].fuzzy = false;
+    }
+}
+
 static void UpdateParticles(Sim *s, float dt)
 {
     for (int i = 0; i < MAX_ENEMIES; i++) {
@@ -618,6 +767,10 @@ static void UpdateParticles(Sim *s, float dt)
             e->knock = (Vector2){ 0 };
             if (e->hurtTimer > 0) e->hurtTimer -= dt;
             continue;
+        }
+        if (e->life > 0) {
+            e->life -= dt;
+            if (e->life <= 0) Decay(s, e);
         }
         EnemyUpdate(e, target, s->world, s->time, dt, &s->rng);
 
@@ -668,6 +821,7 @@ PackedInput InputPack(const PlayerInput *in)
     if (in->observe) p.flags |= IN_OBSERVE;
     if (in->build)   p.flags |= IN_BUILD;
     if (in->cycle)   p.flags |= IN_CYCLE;
+    p.pick = in->pick < PICK_COUNT ? in->pick : 0;
     return p;
 }
 
@@ -683,6 +837,7 @@ PlayerInput InputUnpack(PackedInput p)
     in.observe = p.flags & IN_OBSERVE;
     in.build = p.flags & IN_BUILD;
     in.cycle = p.flags & IN_CYCLE;
+    in.pick = p.pick;
     return in;
 }
 
@@ -704,7 +859,6 @@ void SimStep(Sim *s, const PlayerInput inputs[MAX_PLAYERS], float dt)
 void SimStepPacked(Sim *s, const PackedInput packed[MAX_PLAYERS], unsigned short dtq)
 {
     s->eventCount = 0;
-    if (!s->building) return;   /* paused while choosing or celebrating */
     if (s->rec) ReplayRecStep(s->rec, s, packed, dtq);
     float dt = DtUnpack(dtq);
     s->time += dt;
@@ -712,10 +866,13 @@ void SimStepPacked(Sim *s, const PackedInput packed[MAX_PLAYERS], unsigned short
     PlayerInput inputs[MAX_PLAYERS];
     for (int i = 0; i < MAX_PLAYERS; i++) inputs[i] = InputUnpack(packed[i]);
     for (int i = 0; i < MAX_PLAYERS; i++)
+        if (s->players[i].active) Pick(s, i, inputs[i].pick);
+    UpdateNeeds(s, dt);
+    for (int i = 0; i < MAX_PLAYERS; i++)
         if (s->players[i].active) UpdatePlayer(s, i, &inputs[i], dt);
     for (int k = 0; k < s->world->eyeCount; k++)   /* picked eyes grow back */
         if (s->world->eyes[k].regrow > 0) s->world->eyes[k].regrow -= dt;
     SpawnParticles(s, dt);
     UpdateShots(s, dt);
-    if (s->building) UpdateParticles(s, dt);
+    UpdateParticles(s, dt);
 }

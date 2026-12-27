@@ -28,16 +28,37 @@ const MoleculeDef MOLECULES[MOLECULE_COUNT] = {
       2, { { 0, 1 }, { 0, 2 } } },
 };
 
-void LabStart(Lab *lab, int molecule)
+void LabChoose(Lab *lab, int project) { lab->project = project; }
+
+int LabMolecule(const Lab *lab) { return lab->project >= ELEMENT_COUNT ? lab->project - ELEMENT_COUNT : -1; }
+
+unsigned LabAtomsReady(const Lab *lab)
 {
-    lab->molecule = molecule;
-    lab->built = 0;
-    lab->done = false;
+    int mol = LabMolecule(lab), left[ELEMENT_COUNT];
+    unsigned ready = 0;
+    if (mol < 0) return 0;
+    for (int e = 0; e < ELEMENT_COUNT; e++) left[e] = lab->atoms[e];
+    for (int i = 0; i < MOLECULES[mol].atomCount; i++)
+        if (left[MOLECULES[mol].atoms[i]]-- > 0) ready |= 1u << i;
+    return ready;
 }
 
-Element LabCurrentAtom(const Lab *lab)
+/* The first of the molecule's atoms that isn't in stock, or -1. */
+static int NextAtomIndex(const Lab *lab)
 {
-    return MOLECULES[lab->molecule].atoms[lab->built];
+    int mol = LabMolecule(lab);
+    if (mol < 0) return -1;
+    unsigned ready = LabAtomsReady(lab);
+    for (int i = 0; i < MOLECULES[mol].atomCount; i++) if (!(ready & (1u << i))) return i;
+    return -1;
+}
+
+int LabAtom(const Lab *lab)
+{
+    int mol = LabMolecule(lab);
+    if (mol < 0) return lab->project;
+    int i = NextAtomIndex(lab);
+    return i < 0 ? -1 : (int)MOLECULES[mol].atoms[i];
 }
 
 static int AtomNeeds(Element el, ParticleType t)
@@ -48,31 +69,28 @@ static int AtomNeeds(Element el, ParticleType t)
 
 int LabNeed(const Lab *lab, ParticleType t)
 {
-    const MoleculeDef *m = &MOLECULES[lab->molecule];
-    if (lab->done) return 0;
-    int need;
-    if (lab->built < m->atomCount) need = AtomNeeds(LabCurrentAtom(lab), t);
-    else                           need = t == P_PHOTON ? m->bondCount : 0;
+    int el = LabAtom(lab), need;
+    if (el >= 0) need = AtomNeeds((Element)el, t);
+    else         need = t == P_PHOTON ? MOLECULES[LabMolecule(lab)].bondCount : 0;
     need -= lab->parts[t];
     return need > 0 ? need : 0;
 }
 
 LabEvent LabTryBuild(Lab *lab)
 {
-    const MoleculeDef *m = &MOLECULES[lab->molecule];
-    if (lab->done) return LAB_NOTHING;
-    if (lab->built < m->atomCount) {
-        Element el = LabCurrentAtom(lab);
+    int el = LabAtom(lab);
+    if (el >= 0) {
         if (LabNeed(lab, P_PROTON) || LabNeed(lab, P_NEUTRON) || LabNeed(lab, P_ELECTRON)) return LAB_NOTHING;
         lab->parts[P_PROTON]   -= ELEMENTS[el].protons;
         lab->parts[P_NEUTRON]  -= ELEMENTS[el].neutrons;
         lab->parts[P_ELECTRON] -= ELEMENTS[el].electrons;
-        lab->built++;
+        lab->atoms[el]++;
         return LAB_ATOM;
     }
     if (LabNeed(lab, P_PHOTON)) return LAB_NOTHING;
+    const MoleculeDef *m = &MOLECULES[LabMolecule(lab)];
     lab->parts[P_PHOTON] -= m->bondCount;
-    lab->done = true;
+    for (int i = 0; i < m->atomCount; i++) lab->atoms[m->atoms[i]]--;
     return LAB_MOLECULE;
 }
 
@@ -132,20 +150,46 @@ static void DrawElectronCloud(Vector2 at, float r, int count, int salt, float al
     }
 }
 
-void DrawMolecule(int molecule, Vector2 c, float r, int built, bool next)
+/* A finished atom: a shiny ball with its letter. */
+static void SolidAtom(const ElementDef *el, Vector2 p, float r)
 {
-    DrawMoleculeEx(molecule, c, r, built, next, -1);
+    int fs = (int)(r * 1.1f) < 10 ? 10 : (int)(r * 1.1f);
+    DrawCircleV(p, r, el->color);
+    DrawCircleV((Vector2){ p.x - r * 0.35f, p.y - r * 0.35f }, r * 0.28f, ColorAlpha(WHITE, 0.45f));
+    DrawText(el->symbol, (int)(p.x - MeasureText(el->symbol, fs) / 2.0f), (int)(p.y - fs / 2.0f + 1), fs, el->ink);
 }
 
-void DrawMoleculeEx(int molecule, Vector2 c, float r, int built, bool next, int nextElectrons)
+/* One still to be built: an outline, pulsing if it's the next one. */
+static void EmptyAtom(const ElementDef *el, Vector2 p, float r, bool next)
+{
+    int fs = (int)(r * 1.1f) < 10 ? 10 : (int)(r * 1.1f);
+    float a = next ? 0.55f + 0.45f * sinf((float)GetTime() * 5.0f) : 0.3f;
+    DrawCircleV(p, r, (Color){ 12, 24, 28, 255 });
+    DrawCircleLinesV(p, r, ColorAlpha(next ? MINT : MIST, a));
+    DrawText(el->symbol, (int)(p.x - MeasureText(el->symbol, fs) / 2.0f), (int)(p.y - fs / 2.0f + 1), fs,
+             ColorAlpha(MIST, next ? 0.8f : 0.3f));
+}
+
+void DrawAtom(Element e, Vector2 c, float r, bool made, int nextElectrons)
+{
+    const ElementDef *el = &ELEMENTS[e];
+    if (made) DrawElectronCloud(c, r, el->electrons, 900 + e, 1.0f);
+    else if (nextElectrons > 0) DrawElectronCloud(c, r, nextElectrons < el->electrons ? nextElectrons : el->electrons, 900 + e, 0.7f);
+    if (made) SolidAtom(el, c, r); else EmptyAtom(el, c, r, true);
+}
+
+void DrawMolecule(int molecule, Vector2 c, float r, unsigned ready) { DrawMoleculeEx(molecule, c, r, ready, -1, -1); }
+
+void DrawMoleculeEx(int molecule, Vector2 c, float r, unsigned ready, int next, int nextElectrons)
 {
     const MoleculeDef *m = &MOLECULES[molecule];
-    float unit = r * 2.2f, t = (float)GetTime();
+    float unit = r * 2.2f;
     Vector2 pos[MAX_MOL_ATOMS];
-    for (int i = 0; i < m->atomCount; i++)
+    bool joined = true;
+    for (int i = 0; i < m->atomCount; i++) {
         pos[i] = (Vector2){ c.x + m->layout[i].x * unit, c.y + m->layout[i].y * unit };
-
-    bool joined = built >= m->atomCount;
+        joined &= (ready >> i) & 1;
+    }
     for (int b = 0; b < m->bondCount; b++) {
         int a = m->bonds[b][0], z = m->bonds[b][1];
         DrawLineEx(pos[a], pos[z], fmaxf(2.0f, r * 0.35f), joined ? MIST : ColorAlpha(MINT, 0.18f));
@@ -154,28 +198,14 @@ void DrawMoleculeEx(int molecule, Vector2 c, float r, int built, bool next, int 
     if (r >= 9) {
         for (int i = 0; i < m->atomCount; i++) {
             const ElementDef *el = &ELEMENTS[m->atoms[i]];
-            if (i < built) DrawElectronCloud(pos[i], r, el->electrons, molecule * 16 + i, 1.0f);
-            else if (next && i == built && nextElectrons > 0)   /* filling in as electrons are collected */
+            if ((ready >> i) & 1) DrawElectronCloud(pos[i], r, el->electrons, molecule * 16 + i, 1.0f);
+            else if (i == next && nextElectrons > 0)   /* filling in as electrons are collected */
                 DrawElectronCloud(pos[i], r, nextElectrons < el->electrons ? nextElectrons : el->electrons, molecule * 16 + i, 0.7f);
         }
     }
     for (int i = 0; i < m->atomCount; i++) {
-        const ElementDef *el = &ELEMENTS[m->atoms[i]];
-        const char *s = el->symbol;
-        int fs = (int)(r * 1.1f);
-        if (fs < 10) fs = 10;
-        Vector2 tp = { pos[i].x - MeasureText(s, fs) / 2.0f, pos[i].y - fs / 2.0f + 1 };
-        if (i < built) {
-            DrawCircleV(pos[i], r, el->color);
-            DrawCircleV((Vector2){ pos[i].x - r * 0.35f, pos[i].y - r * 0.35f }, r * 0.28f, ColorAlpha(WHITE, 0.45f));
-            DrawText(s, (int)tp.x, (int)tp.y, fs, el->ink);
-        } else {
-            bool hl = next && i == built;
-            float a = hl ? 0.55f + 0.45f * sinf(t * 5.0f) : 0.3f;
-            DrawCircleV(pos[i], r, (Color){ 12, 24, 28, 255 });
-            DrawCircleLinesV(pos[i], r, ColorAlpha(hl ? MINT : MIST, a));
-            DrawText(s, (int)tp.x, (int)tp.y, fs, ColorAlpha(MIST, hl ? 0.8f : 0.3f));
-        }
+        if ((ready >> i) & 1) SolidAtom(&ELEMENTS[m->atoms[i]], pos[i], r);
+        else                  EmptyAtom(&ELEMENTS[m->atoms[i]], pos[i], r, i == next);
     }
 }
 
@@ -190,25 +220,25 @@ static void PartRow(ParticleType t, int have, int need, int x, int y)
              ok ? MINT : ColorAlpha(MIST, 0.85f));
 }
 
-void DrawLabPanel(const Lab *lab, int quarks, Rectangle a)
+void DrawLabPanel(const Lab *lab, Rectangle a)
 {
-    const MoleculeDef *m = &MOLECULES[lab->molecule];
+    int mol = LabMolecule(lab), el = LabAtom(lab);
     DrawRectangleRec(a, (Color){ 7, 13, 16, 215 });
     DrawRectangleLinesEx(a, 1.5f, ColorAlpha(MINT, 0.45f));
 
     int x = (int)a.x + 10, y = (int)a.y + 8;
     DrawText("BUILDING", x, y, 12, ColorAlpha(MINT, 0.7f));
-    DrawText(TextFormat("%s  %s", m->name, m->formula), x, y + 15, 18, MIST);
-
-    DrawMoleculeEx(lab->molecule, (Vector2){ a.x + a.width / 2, a.y + 82 }, 13, lab->built, true, lab->parts[P_ELECTRON]);
+    Vector2 mid = { a.x + a.width / 2, a.y + 82 };
+    if (mol >= 0) {
+        DrawText(TextFormat("%s  %s", MOLECULES[mol].name, MOLECULES[mol].formula), x, y + 15, 18, MIST);
+        DrawMoleculeEx(mol, mid, 13, LabAtomsReady(lab), NextAtomIndex(lab), lab->parts[P_ELECTRON]);
+    } else {
+        DrawText(TextFormat("%s atoms", ELEMENTS[el].name), x, y + 15, 18, MIST);
+        DrawAtom((Element)el, mid, 20, false, lab->parts[P_ELECTRON]);
+    }
 
     y = (int)a.y + 130;
-    if (lab->done) {
-        DrawText("Finished!", x, y, 18, MINT);
-        return;
-    }
-    if (lab->built < m->atomCount) {
-        Element el = LabCurrentAtom(lab);
+    if (el >= 0) {
         const ElementDef *d = &ELEMENTS[el];
         DrawText(TextFormat("Next atom: %s", d->name), x, y, 16, MINT);
         y += 24;
@@ -218,8 +248,9 @@ void DrawLabPanel(const Lab *lab, int quarks, Rectangle a)
     } else {
         DrawText("Join them with light!", x, y, 16, MINT);
         y += 24;
-        PartRow(P_PHOTON, lab->parts[P_PHOTON], m->bondCount, x, y);
+        PartRow(P_PHOTON, lab->parts[P_PHOTON], MOLECULES[mol].bondCount, x, y);
         y += 22;
     }
-    DrawText(TextFormat("Quarks %d/3 -> free part", quarks), x, y + 4, 14, ColorAlpha(MIST, 0.55f));
+    if (lab->parts[P_UP] || lab->parts[P_DOWN])
+        DrawText(TextFormat("Quarks: %d up  %d down", lab->parts[P_UP], lab->parts[P_DOWN]), x, y + 4, 14, ColorAlpha(MIST, 0.55f));
 }
