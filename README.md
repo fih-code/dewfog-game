@@ -33,20 +33,42 @@ Stats live in `src/characters.c`.
 
 ## How to play
 
-1. Choose **1 Player**, **2 Players** or **Online**. Two players share one keyboard and screen; online, up to 4 friends each play on their own computer (see below). Either way you build the same molecule together.
-   Each picks a character, then together you pick a raw material to build: **Water** (H2O), **Methane** (CH4), **Ammonia** (NH3), **Oxygen** (O2) or **Carbon dioxide** (CO2).
+1. Choose **1 Player**, **2 Players** or **Online**. Two players share one keyboard and screen; online, up to 4 friends each play on their own computer (see below). Either way you build together.
+   Each picks a character, and you're straight into play. You don't choose what to build beforehand.
+   Press **C** (Back on a gamepad) at **any time** to open the **build menu** and choose an atom (H, C, N, O)
+   or a molecule: **Water** (H2O), **Methane** (CH4), **Ammonia** (NH3), **Oxygen** (O2) or **Carbon dioxide** (CO2).
+   Switch as often as you like: all your parts and atoms are kept. The game starts on Water. Offline, the game
+   waits while the menu is open.
 2. Sling slime at particles. Your **slime fetcher** shoots out a sticky slime tongue. A particle it **zaps**
    gets stuck in the goo and is pulled back to you, and it counts when it arrives.
    The fetcher holds 30 globs (the bar next to your hearts). When it runs low, walk into a bubbling
    **slime pool** to fill it up. Pools never run dry, and the ones you've seen show on the map.
-3. Atoms build themselves, one after another, as soon as you have enough parts.
+3. Atoms build themselves, one after another, as soon as you have enough parts, and go into stock.
    They use real numbers: Hydrogen is 1 proton + 1 electron; Carbon is 6 of each; Nitrogen 7; Oxygen 8.
 4. When all atoms are built, zap photons: each bond between atoms needs one spark of light.
-5. Molecule done! Pick a new one. Leftover parts carry over.
-6. Every molecule you build goes on your **collection shelf** (on the "What will you build?" screen).
-   Build all five for the finale: fireworks, a fanfare and the title **Master Molecule Maker**. Then keep exploring!
+5. Molecule done! It goes into stock and the next one starts, until you choose something else.
+6. Use what you've made to **stay alive** (see below) and to build shelters.
+7. Build all five molecules for the finale: fireworks, a fanfare and the title **Master Molecule Maker**. Then keep exploring!
 
 About half of the particles that appear are ones you still need, so you never get stuck.
+
+## Staying alive
+
+Four bars at the top left show how the team is doing. They run down slowly, and everyone shares them. When one
+is empty, everyone loses a heart every 30 seconds until it is filled again. Pick a supply in the bottom row of
+the build menu to use it. A batch is made from stock when none is ready, and gives several portions.
+
+| Supply | Made from | Portions | One portion fills | You get back | The chemistry |
+|---|---|---|---|---|---|
+| Air tank | 1 O2 | 2 | Air 100% | | we breathe oxygen |
+| Water bottle | 1 H2O | 2 | Water 100% | | |
+| Sugar plant | 1 CO2 + 1 H2O | 2 | Food 50% | 1 O2 | photosynthesis: CO2 + H2O → sugar + O2 |
+| Vegetable garden | 1 CO2 + 1 H2O + 1 NH3 | 3 | Food 100% | 1 O2 | ammonia is plant food |
+| Charcoal fire | 1 carbon atom + 1 O2 | 2 | Warmth 50% | 1 CO2 | C + O2 → CO2 |
+| Gas heater | 1 CH4 + 2 O2 | 3 | Warmth 100% | 1 CO2 + 2 H2O | CH4 + 2 O2 → CO2 + 2 H2O |
+
+A full bar lasts 24 minutes for air, 28 for water, 36 for warmth and 45 for food. The times and recipes are in
+`src/supply.c`.
 
 ## Playing online
 
@@ -54,7 +76,7 @@ No server needed: one player's game is the host and the others join it.
 
 1. **Host:** choose **Online**, then **Host a game**. The screen shows your address (like `192.168.1.20`). Pick your character, and friends can join from then on, even mid-game.
 2. **Friends:** choose **Online**, then **Join a game**, type the host's address and press Enter.
-3. The host picks what to build and moves on after each molecule; everyone else follows along.
+3. Anyone can open the build menu and choose what the team builds, at any time. Online the game doesn't wait while the menu is open.
 
 - Up to 4 players. Everyone needs the same version of the game.
 - On the same home network (Wi-Fi) it works right away.
@@ -65,10 +87,8 @@ No server needed: one player's game is the host and the others join it.
 ## Running a dedicated server (for example on Amazon)
 
 Normally one player's game hosts. If you want a game that's always there, even when no one in particular is
-hosting, run the **dedicated server**. It has no window or sound and no player of its own. It picks the next
-molecule by itself: the first one the team hasn't made yet, shown on everyone's screen for 4 seconds before
-building starts, and the next one 8 seconds after a molecule is finished. While nobody is connected, the game
-waits.
+hosting, run the **dedicated server**. It has no window or sound and no player of its own. The
+players choose what to build, as in any online game. While nobody is connected, the game waits.
 
 ```sh
 make server                      # builds ./dewfog-server
@@ -161,6 +181,8 @@ a second. Notes for the website:
   by `game_id`, alongside `"used"`). Check that each game's leftovers (brought + made - used) are taken at
   most once in total, and that every game something was taken from is there and valid. The stats page does
   this, oldest game first, and lists a game that breaks the rule as rejected with the reason.
+- **`used` can be below 0.** It counts molecules turned into blocks and supplies, minus the ones the reactions
+  gave back. A fire gives CO2, for example. Leftovers are still brought + made - used.
 - **Keep a checker for each `rules` fingerprint** that was ever released, so old files still check after the
   game is updated. The Makefile does this for you: every `dewfog-verify` it builds is also copied to
   `checkers/dewfog-verify-<rules>`, and the stats page picks the one that matches each file. Don't delete
@@ -205,9 +227,24 @@ community: change them in `EARTH` at the top of the script in `web/index.html`.
 | Neutron | green | crystal fields | +1 neutron (sleepy until slimed) |
 | Electron | blue | regolith, stardust | +1 electron (fast, zig-zags) |
 | Photon | yellow | stardust | +1 light, used to join atoms |
-| Quark | orange | regolith | come in threes; 3 quarks = a free proton or neutron |
+| Up and down quark | orange, green | regolith | come in threes; 2 up + 1 down = a proton, 1 up + 2 down = a neutron |
 | Gluon | pink | crystal fields | +1 heart (touching one makes you sticky and slow) |
-| Neutrino | cyan | anywhere (rare) | a free part you still need |
+| Electron, muon and tau neutrino | cyan, blue, violet | anywhere (rare) | a free part you still need |
+| Strange, charm, bottom and top quark | lime, rose, violet-blue, gold | anywhere (rare) | an up quark, and 1, 2, 3 or 4 light |
+| Muon, tau | indigo, purple | anywhere (rare) | +1 electron, and 1 or 2 light |
+| W boson | coral | anywhere (rare) | turns a spare neutron into a proton and an electron, or a spare proton into a neutron; otherwise +1 electron |
+| Z boson | steel blue | anywhere (rare) | 2 parts you still need |
+| Higgs boson | cream | anywhere (rare) | all your hearts back, and 2 light |
+
+These are the 17 particles of the Standard Model, plus the proton and the neutron, which are made of quarks.
+Antiparticles are not in the game.
+
+### Decay
+
+Heavy particles don't last, so be quick! In the game, as in nature, top turns into bottom, then charm, strange
+and up. A tau turns into a muon, and a muon into an electron. A W turns into an electron, a Z into a neutrino,
+and a Higgs into two photons. (Real ones can decay in several ways, and most do it in far less than a millionth
+of a second. The game shows one way for each.) Neutrinos keep changing between their three kinds as they fly.
 
 ### Superposition
 
@@ -240,9 +277,9 @@ slimes teach that **opposite charges attract and the same charges push apart**:
 | Slime | Looks and sounds | Extra good on (3x power) | Pushed away by |
 |---|---|---|---|
 | Green goo | classic bloop-splort | nothing special: normal on everything | nothing |
-| Red + slime | crackles with sparks, fizzy zip | electrons, and the tongue bends toward them | protons (same charge) |
-| Blue - slime | bubbly, low gloop | protons, and the tongue bends toward them | electrons (same charge) |
-| Yellow sticky slime | thick and drippy, stretchy boing | neutrons, photons and neutrinos (no charge); grabs from further away | nothing |
+| Red + slime | crackles with sparks, fizzy zip | minus particles, and the tongue bends toward them: electron, muon, tau, down, strange and bottom quark | plus particles (same charge) |
+| Blue - slime | bubbly, low gloop | plus particles, and the tongue bends toward them: proton, up, charm and top quark, W boson | minus particles (same charge) |
+| Yellow sticky slime | thick and drippy, stretchy boing | neutrons, photons, neutrinos, Z and Higgs bosons (no charge); grabs from further away | nothing |
 
 There is always a green pool next to the start. Colours are in `src/slime.c`, and pools are placed in `src/world.c`.
 
@@ -323,6 +360,7 @@ One player:
 | E / K / right-click | Observe: freeze the particles around you |
 | Q / Tab | Choose a kind of block |
 | F / L | Place a block in front of you (or pick one up) |
+| C | Open the build menu: atoms, molecules and supplies |
 | R or Space | Try again after too many bumps |
 
 Two players on one keyboard:
@@ -334,6 +372,7 @@ Two players on one keyboard:
 | Shoot slime | Hold Space (or hold left mouse to aim) | Hold Enter (or Right Ctrl / Numpad 0) |
 | Observe | E (or right-click) | Right Shift (or Numpad 1) |
 | Choose / place a block | Q / F | . / / (or Numpad 3 / Numpad 2) |
+| Build menu | C | , (or Numpad 4) |
 | Come back after a bonk | Space or R | Enter (any zap key) |
 
 The camera zooms out to keep you both on screen, and you can't wander further apart than fits.
@@ -350,6 +389,7 @@ Gamepads (any controller raylib recognises, such as Xbox, PlayStation or Switch 
 | Aim and shoot | Push the right stick |
 | Observe | Y (top face button) or left bumper |
 | Choose / place a block | B / X |
+| Build menu | Back |
 | Come back after a bonk | Any zap button, or Start |
 
 Button names on the Controls screen are Xbox names. On PlayStation, A is Cross, B is Circle, X is Square and Y is Triangle.
@@ -384,10 +424,13 @@ Everyone:
 - `src/characters.c`: playable characters and their stats
 - `src/spark.c`: how the particles look: glowing little creatures in the same style as the players, each with its own shape and colour (drawing only, not part of the rules)
 - `src/glow.c`: the eyes, arms, wisps and soft light the players and particles share (drawing only)
+- `src/ground.c`: how the terrain looks: the rounded coast and its cliffs, crystals, boulders, craters, beacons and built blocks (drawing only; what is solid is still up to `src/world.c`)
 - `src/ghost.c`: how the players look: glowing ghosts with big eyes, little arms and a wispy tail that streams behind them, each with its own colour and something to wear (drawing only, not part of the rules)
 - `src/keymap.c`: which keys do what for one player, Player 1 and Player 2, and which gamepad buttons do what, changed on the Controls screen and saved in `keys.cfg` (this computer only, not part of the rules)
 - `src/particles.c`: particle enemy types, stats and sprite textures
 - `src/slime.c`: slime colours and which particles each one is good at (part of the rules)
+- `src/supply.c`: air, water, food and warmth, and the supplies that fill them (part of the rules)
+- `src/menu.c`: the build menu and the four bars (drawing and choosing only, not part of the rules)
 - `src/build.c`: the blocks you can build and their recipes (part of the rules)
 - `src/entity.c`: player and particles, movement, AI, drawing
 - `src/chemistry.c`: atoms, molecules, building progress, the building panel

@@ -210,7 +210,7 @@ int MenuDraw(BuildMenu *m, const Sim *s, int sw, int sh, const char *hint)
         const SupplyDef *d = &SUPPLIES[m->col];
         const char *left = Leaves(m->col);
         Fit(d->blurb, cx, y + 2, 18, tw, MINT);
-        Fit(TextFormat("%s makes %d.%s%s", SupplyRecipe(m->col), d->portions, left[0] ? "  You get back " : "", left), cx, y + 27, 16, tw, ColorAlpha(MIST, 0.85f));
+        Fit(TextFormat("%s makes %d portions.%s%s", SupplyRecipe(m->col), d->portions, left[0] ? "  You get back " : "", left), cx, y + 27, 16, tw, ColorAlpha(MIST, 0.85f));
     } else if (m->row == ROW_MOLECULES) {
         int p, n, e;
         MoleculeTotals(m->col, &p, &n, &e);

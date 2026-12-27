@@ -278,7 +278,7 @@ void SparkDraw(ParticleType type, Vector2 c, float s, Vector2 look, Vector2 flow
             Stroke(z[4], (Vector2){ b.x + bw * 0.85f, b.y }, ww, col);
         }
     } else if (type == P_CHARM) {   /* a little heart floats above it */
-        Vector2 h = { c.x + facing * s * 0.1f, c.y - s * (1.35f + 0.08f * sinf(t * 4)) };
+        Vector2 h = { c.x + facing * s * 0.1f, c.y - s * (1.75f + 0.08f * sinf(t * 4)) };
         float r = s * 0.17f;
         DrawCircleV((Vector2){ h.x - r * 0.8f, h.y }, r, body);
         DrawCircleV((Vector2){ h.x + r * 0.8f, h.y }, r, body);

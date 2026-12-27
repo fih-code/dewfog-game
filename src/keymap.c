@@ -268,6 +268,8 @@ const char *KeyName(int key)
     if (key > KEY_SPACE && key <= KEY_GRAVE) {
         /* printable keys: what this keyboard layout prints on them (a Swedish "-" is raylib's "/") */
         const char *n = IsWindowReady() ? glfwGetKeyName(key, 0) : NULL;
+        if (n && n[0] == ',') return "Comma";   /* too small to read in a hint */
+        if (n && n[0] == '.') return "Period";
         if (n && n[0]) {
             snprintf(b, 64, "%s", n);
             for (unsigned char *p = (unsigned char *)b; *p; p++) {
