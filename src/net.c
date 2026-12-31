@@ -2,10 +2,12 @@
 #include "characters.h"
 #include "replay.h"   /* DEWFOG_RULES: everyone online must play by the same rules */
 #include "raymath.h"
+#include "slime.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -35,6 +37,8 @@ enum { MSG_HELLO = 1, MSG_WELCOME, MSG_REJECT, MSG_INPUT, MSG_SNAPSHOT };
 #define SNAP_INTERVAL (1.0f / 30.0f)
 #define MAX_QUEUED    255
 #define MAX_MSG       (60 * 1024)
+#define HELLO_WAIT    5.0    /* seconds a new connection gets to say hello, so strangers can't sit on the places */
+#define SILENCE_MAX   60.0   /* a game sends input every frame: this long without any means it's gone */
 
 /* Inputs are numbered so the client knows which ones a snapshot already includes. */
 typedef struct { unsigned seq; PlayerInput in; } InputMsg;
@@ -55,7 +59,16 @@ typedef struct {
     InputMsg queue[INPUT_QUEUE];   /* inputs waiting to be used, one per sim step */
     int queued;
     unsigned appliedSeq;     /* newest input the sim has used, told back in snapshots */
+    bool rejected;           /* told why it can't join: close once that is sent */
+    double heard;            /* host: when it connected, or last sent something valid */
 } Conn;
+
+static double Now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
 
 static void SetNonBlocking(int fd)
 {
@@ -165,6 +178,162 @@ static void Get(Reader *r, void *out, int len)
     r->pos += len;
 }
 
+/* ---------- never trust the other computer ----------
+ * What arrives may be broken, or made up by someone who wants to do harm. The rest of
+ * the game uses these numbers to look things up in lists and to decide how much to draw,
+ * so every one is brought into its real range here, before anything else sees it. */
+
+/* A bool must be exactly 0 or 1; the byte that arrived can be anything. */
+static void FixBool(bool *b)
+{
+    unsigned char raw;
+    memcpy(&raw, b, 1);
+    *b = raw != 0;
+}
+
+/* Out of range becomes the nearest allowed value. */
+static void FixInt(int *v, int lo, int hi) { *v = *v < lo ? lo : *v > hi ? hi : *v; }
+
+/* A kind of something: the nearest one would be a wrong guess, so use the first. */
+static int FixKind(int v, int count) { return v >= 0 && v < count ? v : 0; }
+
+static void FixFloat(float *v, float lo, float hi)
+{
+    if (!isfinite(*v)) *v = 0;
+    *v = *v < lo ? lo : *v > hi ? hi : *v;
+}
+
+static void FixVec(Vector2 *v, float lo, float hi) { FixFloat(&v->x, lo, hi); FixFloat(&v->y, lo, hi); }
+
+#define COUNT_MAX  1000000    /* far more of anything than a real game has */
+#define TIMER_MAX  10000.0f
+#define HEARTS_MAX 64
+#define WORLD_SIZE ((float)(MAP_W * TILE))
+#define OUTSIDE    2000.0f    /* particles and slime may be a little outside the map */
+_Static_assert(MAP_W == MAP_H, "FixVec uses one size for both directions");
+
+static void FixCounts(int *v, int n) { for (int i = 0; i < n; i++) FixInt(&v[i], -COUNT_MAX, COUNT_MAX); }
+
+static void FixEntity(Entity *e, EntityKind kind)
+{
+    e->kind = kind;
+    e->character = FixKind(e->character, CHARACTER_COUNT);
+    e->type = (ParticleType)FixKind((int)e->type, PARTICLE_COUNT);
+    FixBool(&e->alive);
+    if (kind == EN_PLAYER) FixVec(&e->pos, 0, WORLD_SIZE - 1);
+    else                   FixVec(&e->pos, -OUTSIDE, WORLD_SIZE + OUTSIDE);
+    FixVec(&e->knock, -5000, 5000);
+    FixVec(&e->facing, -1, 1);
+    FixFloat(&e->radius, 1, 100);
+    FixFloat(&e->speed, 0, 5000);
+    FixInt(&e->damage, 0, 1000);
+    FixFloat(&e->range, 0, 5000);
+    FixFloat(&e->attackRate, 0, TIMER_MAX);
+    FixInt(&e->maxHp, 1, HEARTS_MAX);
+    FixInt(&e->hp, -1000, e->maxHp);
+    FixFloat(&e->hurtTimer, -TIMER_MAX, TIMER_MAX);
+    FixFloat(&e->cooldown, -TIMER_MAX, TIMER_MAX);
+    FixFloat(&e->slowTimer, -TIMER_MAX, TIMER_MAX);
+    FixInt(&e->slime, 0, SLIME_TANK);
+    e->slimeKind = FixKind(e->slimeKind, SLIME_COUNT);
+    FixInt(&e->observes, 0, OBSERVE_MAX);
+    e->buildKind = FixKind(e->buildKind, BLOCK_KINDS);
+    FixFloat(&e->frozen, -TIMER_MAX, TIMER_MAX);
+    FixBool(&e->moving);
+    FixFloat(&e->thinkTimer, -TIMER_MAX, TIMER_MAX);
+    FixVec(&e->wander, -1, 1);
+    FixBool(&e->provoked);
+    FixFloat(&e->dashTimer, -TIMER_MAX, TIMER_MAX);
+    FixVec(&e->dashDir, -1, 1);
+    FixFloat(&e->phase, -TIMER_MAX, TIMER_MAX);
+    FixFloat(&e->life, -TIMER_MAX, TIMER_MAX);
+    FixBool(&e->fuzzy);
+    FixFloat(&e->fuzzSpin, -TIMER_MAX, TIMER_MAX);
+    if (e->partner < 0 || e->partner >= MAX_ENEMIES) e->partner = -1;
+    FixInt(&e->spin, -1, 1);
+    FixBool(&e->pairBonus);
+}
+
+static void FixShot(Shot *s)
+{
+    FixBool(&s->alive);
+    FixBool(&s->back);
+    FixVec(&s->pos, -OUTSIDE, WORLD_SIZE + OUTSIDE);
+    FixVec(&s->vel, -5000, 5000);
+    FixFloat(&s->life, -TIMER_MAX, TIMER_MAX);
+    FixInt(&s->power, 0, 1000);
+    s->owner = FixKind(s->owner, MAX_PLAYERS);
+    s->kind = FixKind(s->kind, SLIME_COUNT);
+    if (s->carry < 0 || s->carry >= PARTICLE_COUNT) s->carry = -1;
+    FixBool(&s->carryPair);
+}
+
+static void FixHeader(SnapHeader *h)
+{
+    FixFloat(&h->time, 0, 1e9f);
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+        SimPlayer *p = &h->players[i];
+        FixBool(&p->active);
+        p->character = FixKind(p->character, CHARACTER_COUNT);
+        FixFloat(&p->regenTimer, 0, TIMER_MAX);
+        FixEntity(&p->e, EN_PLAYER);
+    }
+    h->lab.project = FixKind(h->lab.project, PROJECT_COUNT);
+    FixCounts(h->lab.parts, PARTICLE_COUNT);
+    FixCounts(h->lab.atoms, ELEMENT_COUNT);
+    for (int k = 0; k < NEED_COUNT; k++) FixFloat(&h->need[k], 0, 1);
+    FixCounts(h->supply, SUPPLY_COUNT);
+    FixCounts(h->made, MOLECULE_COUNT);
+    FixCounts(h->used, MOLECULE_COUNT);
+    for (int m = 0; m < MOLECULE_COUNT; m++) FixInt(&h->brought[m], 0, MAX_BRING * COUNT_MAX);
+    FixCounts(h->ready, BLOCK_KINDS);
+    FixInt(&h->zapped, 0, COUNT_MAX);
+    FixInt(&h->beaconsLit, 0, MAX_SHRINES);
+    FixVec(&h->spawn, 0, WORLD_SIZE - 1);
+}
+
+/* Tidy an event. False if it makes no sense: then it is left out. */
+static bool FixEvent(SimEvent *ev)
+{
+    #define IS(v, count) ((v) >= 0 && (v) < (count))
+    FixVec(&ev->pos, -OUTSIDE, WORLD_SIZE + OUTSIDE);
+    if (ev->player < -1 || ev->player >= MAX_PLAYERS) return false;
+    switch (ev->type) {
+    case EV_SHOT: case EV_REFILL:                           return IS(ev->a, SLIME_COUNT);
+    case EV_SPLAT:                                          return IS(ev->b, SLIME_COUNT);
+    case EV_GRAB:                                           return IS(ev->a, PARTICLE_COUNT) && IS(ev->c, SLIME_COUNT);
+    case EV_REPEL:                                          return IS(ev->a, PARTICLE_COUNT) && IS(ev->b, SLIME_COUNT);
+    case EV_BUILD: case EV_UNBUILD: case EV_CYCLE:          return IS(ev->a, BLOCK_KINDS);
+    case EV_CANT_BUILD:                                     return IS(ev->b, BLOCK_KINDS);
+    case EV_ZAP:   /* b = the part it gave; only a few kinds may give none (-1) */
+        if (!IS(ev->a, PARTICLE_COUNT) || ev->b < -1 || ev->b >= PARTICLE_COUNT) return false;
+        return ev->b >= 0 || !(IsNeutrino((ParticleType)ev->a) || ev->a == P_Z);
+    case EV_DECAY:                                          return IS(ev->a, PARTICLE_COUNT) && IS(ev->b, PARTICLE_COUNT);
+    case EV_PAIR: case EV_SETTLE:                           return IS(ev->a, PARTICLE_COUNT);
+    case EV_CHOOSE:                                         return IS(ev->a, PROJECT_COUNT);
+    case EV_SUPPLY: case EV_NO_SUPPLY:                      return IS(ev->a, SUPPLY_COUNT);
+    case EV_HUNGER:                                         return IS(ev->a, NEED_COUNT);
+    case EV_ATOM:                                           return IS(ev->a, ELEMENT_COUNT);
+    case EV_MOLECULE:                                       return IS(ev->a, MOLECULE_COUNT);
+    case EV_OBSERVE: case EV_NO_OBSERVE: case EV_EYE: case EV_EMPTY:
+    case EV_BEACON: case EV_BUMPED_OUT: case EV_MEASURE:    return true;
+    }
+    return false;   /* not a kind of event we know */
+    #undef IS
+}
+
+static void FixInput(PlayerInput *in)
+{
+    FixVec(&in->move, -1, 1);
+    FixVec(&in->aim, -1e6f, 1e6f);
+    FixBool(&in->shoot);
+    FixBool(&in->respawn);
+    FixBool(&in->observe);
+    FixBool(&in->build);
+    FixBool(&in->cycle);
+    if (in->pick >= PICK_COUNT) in->pick = 0;
+}
+
 /* ================= host ================= */
 
 static struct {
@@ -224,12 +393,14 @@ static void HostDrop(Sim *s, Conn *c)
 
 static void HostHandle(Sim *s, Conn *c, int type, const unsigned char *data, int len)
 {
+    if (c->rejected) return;   /* on its way out */
     if (type == MSG_HELLO && !c->welcomed && len == (int)sizeof(Hello)) {
         Hello h;
         memcpy(&h, data, sizeof h);
         if (h.magic != NET_MAGIC || h.version != NET_VERSION) {
             const char *why = "Your game is a different version from the host's. Use the same version on both computers.";
             ConnQueue(c, MSG_REJECT, why, (int)strlen(why) + 1);
+            c->rejected = true;
             return;
         }
         int character = h.character >= 0 && h.character < CHARACTER_COUNT ? h.character : 0;
@@ -237,15 +408,19 @@ static void HostHandle(Sim *s, Conn *c, int type, const unsigned char *data, int
         if (id < 0) {
             const char *why = "That game is full (4 players).";
             ConnQueue(c, MSG_REJECT, why, (int)strlen(why) + 1);
+            c->rejected = true;
             return;
         }
         c->player = id;
         c->welcomed = true;
+        c->heard = Now();
         Welcome w = { NET_MAGIC, NET_VERSION, host.seed, id };
         ConnQueue(c, MSG_WELCOME, &w, sizeof w);
     } else if (type == MSG_INPUT && c->welcomed && len == (int)sizeof(InputMsg)) {
         InputMsg m;
         memcpy(&m, data, sizeof m);
+        FixInput(&m.in);
+        c->heard = Now();
         if (Vector2Length(m.in.move) > 1) m.in.move = Vector2Normalize(m.in.move);
         if (m.in.respawn) c->respawn = true;
         if (m.in.observe) c->observe = true;
@@ -263,6 +438,7 @@ static void HostHandle(Sim *s, Conn *c, int type, const unsigned char *data, int
 void NetHostPoll(Sim *s)
 {
     if (!host.on) return;
+    double now = Now();
     for (;;) {   /* new arrivals */
         int fd = accept(host.listenFd, NULL, NULL);
         if (fd < 0) break;
@@ -270,7 +446,7 @@ void NetHostPoll(Sim *s)
         for (int i = 0; i < MAX_PLAYERS && !slot; i++) if (!host.conns[i].used) slot = &host.conns[i];
         if (!slot) { close(fd); continue; }
         SetNonBlocking(fd);
-        *slot = (Conn){ .fd = fd, .used = true, .player = -1 };
+        *slot = (Conn){ .fd = fd, .used = true, .player = -1, .heard = now };
     }
     for (int i = 0; i < MAX_PLAYERS; i++) {
         Conn *c = &host.conns[i];
@@ -282,7 +458,9 @@ void NetHostPoll(Sim *s)
             HostHandle(s, c, type, data, len);
             ConnConsume(c);
         }
-        if (type < 0 || !ConnFlush(c)) HostDrop(s, c);
+        if (type < 0 || !ConnFlush(c)) { HostDrop(s, c); continue; }
+        if (c->rejected && c->outLen == 0) { HostDrop(s, c); continue; }
+        if (now - c->heard > (c->welcomed ? SILENCE_MAX : HELLO_WAIT)) HostDrop(s, c);
     }
 }
 
@@ -329,8 +507,13 @@ void NetHostSend(const Sim *s, float dt)
 
     static unsigned char buf[MAX_MSG];
     Writer w = { buf, 0, sizeof buf };
-    SnapHeader h = { .time = s->time, .lab = s->lab,
-                     .zapped = s->zapped, .beaconsLit = s->beaconsLit, .spawn = s->spawn };
+    SnapHeader h;
+    memset(&h, 0, sizeof h);   /* the gaps between fields are sent too: no leftover memory in them */
+    h.time = s->time;
+    h.lab = s->lab;
+    h.zapped = s->zapped;
+    h.beaconsLit = s->beaconsLit;
+    h.spawn = s->spawn;
     memcpy(h.players, s->players, sizeof h.players);
     memcpy(h.need, s->need, sizeof h.need);
     memcpy(h.supply, s->supply, sizeof h.supply);
@@ -418,13 +601,6 @@ static struct {
     bool predValid;
     Vector2 smooth;       /* leftover correction, faded out so fixes don't jump */
 } cl = { .conn = { .fd = -1 } };
-
-static double Now(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec / 1e9;
-}
 
 bool NetClientConnect(const char *address, int character, char *err, int errLen)
 {
@@ -517,6 +693,7 @@ static void ApplySnapshot(Sim *s, const unsigned char *data, int len)
     SnapHeader h;
     Get(&r, &h, sizeof h);
     if (r.bad) return;
+    FixHeader(&h);
 
     /* where things are drawn right now becomes the start of the slide */
     for (int i = 0; i < MAX_PLAYERS; i++) cl.fromP[i] = s->players[i].e.pos;
@@ -553,6 +730,7 @@ static void ApplySnapshot(Sim *s, const unsigned char *data, int len)
         Entity e;
         Get(&r, &e, sizeof e);
         if (r.bad || idx >= MAX_ENEMIES) { r.bad = true; break; }
+        FixEntity(&e, EN_ENEMY);
         s->enemies[idx] = e;
         cl.toE[idx] = e.pos;
         bool same = oldE[idx].alive && oldE[idx].type == e.type && Vector2Distance(cl.fromE[idx], e.pos) < 200;
@@ -568,6 +746,7 @@ static void ApplySnapshot(Sim *s, const unsigned char *data, int len)
         Shot sh;
         Get(&r, &sh, sizeof sh);
         if (r.bad || idx >= MAX_SHOTS) { r.bad = true; break; }
+        FixShot(&sh);
         s->shots[idx] = sh;
         cl.toS[idx] = sh.pos;
         if (!oldS[idx].alive || Vector2Distance(cl.fromS[idx], sh.pos) > 60) cl.fromS[idx] = sh.pos;
@@ -579,7 +758,7 @@ static void ApplySnapshot(Sim *s, const unsigned char *data, int len)
     for (int k = 0; k < n && !r.bad; k++) {
         SimEvent ev;
         Get(&r, &ev, sizeof ev);
-        if (!r.bad && s->eventCount < MAX_EVENTS) s->events[s->eventCount++] = ev;
+        if (!r.bad && s->eventCount < MAX_EVENTS && FixEvent(&ev)) s->events[s->eventCount++] = ev;
     }
 
     unsigned short nb = 0;   /* built blocks: replace ours with the host's */
@@ -651,6 +830,7 @@ NetClientResult NetClientPoll(Sim *s, char *err, int errLen)
     while ((type = ConnNext(c, &data, &len)) > 0) {
         if (type == MSG_REJECT) {
             snprintf(err, (size_t)errLen, "%.*s", len, (const char *)data);
+            for (char *p = err; *p; p++) if (*p < 32 || *p > 126) *p = '?';   /* plain text only */
             NetClientStop();
             return NETC_FAILED;
         }
@@ -658,6 +838,11 @@ NetClientResult NetClientPoll(Sim *s, char *err, int errLen)
             Welcome w;
             memcpy(&w, data, sizeof w);
             ConnConsume(c);
+            if (w.magic != NET_MAGIC || w.version != NET_VERSION || w.player < 0 || w.player >= MAX_PLAYERS) {
+                snprintf(err, (size_t)errLen, "That computer's answer made no sense. Is it really hosting Dewfog?");
+                NetClientStop();
+                return NETC_FAILED;
+            }
             cl.welcomed = true;
             cl.seed = w.seed;
             cl.player = w.player;

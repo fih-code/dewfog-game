@@ -87,7 +87,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def ours(self):
+        """Is the request really for this computer? A web page elsewhere can point its own
+        name at 127.0.0.1, but then the Host it asks for is still that name."""
+        port = self.server.server_address[1]
+        return self.headers.get("Host", "") in (f"127.0.0.1:{port}", f"localhost:{port}")
+
     def do_GET(self):
+        if not self.ours():
+            return self.send(403, b"forbidden", "text/plain")
         if self.path in ("/", "/index.html"):
             with open(os.path.join(HERE, "index.html"), "rb") as f:
                 self.send(200, f.read(), "text/html; charset=utf-8")
@@ -98,6 +106,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(404, b"not found", "text/plain")
 
     def do_POST(self):
+        if not self.ours():
+            return self.send(403, b"forbidden", "text/plain")
         if self.path != "/api/verify":
             return self.send(404, b"not found", "text/plain")
         # only our own page may ask: browsers send Origin on cross-site posts
@@ -106,8 +116,12 @@ class Handler(BaseHTTPRequestHandler):
         if origin and origin not in ("http://" + host,):
             print(f"refused a check from another page ({origin}); open http://{host} instead", flush=True)
             return self.send(403, b"forbidden", "text/plain")
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
         name = os.path.basename(unquote(self.headers.get("X-File-Name", "export.dewfog")))[:200]
+        name = "".join(c if c.isprintable() else "?" for c in name)   # it is printed in the terminal
         if length <= 0 or length > MAX_BYTES:
             body = {"valid": False, "reason": "The file is empty or too big to be a Dewfog export."}
         else:

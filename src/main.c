@@ -1061,6 +1061,7 @@ static void DrawBuildHints(const Game *g)
         Vector2 front = Vector2Add(p->pos, Vector2Scale(p->facing, 30));
         int tx = (int)floorf(front.x / TILE), ty = (int)floorf(front.y / TILE);
         float x = tx * (float)TILE, y = ty * (float)TILE, a = fminf(1.0f, g->buildHint[id]);
+        if (tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H) continue;   /* the edge of the map */
         if (world.blockAt[ty][tx]) {   /* F would pick this one up */
             DrawRectangleLinesEx((Rectangle){ x - 2, y - 2, TILE + 4, TILE + 4 }, 2, ColorAlpha(MIST, 0.7f * a));
             continue;
@@ -1859,7 +1860,8 @@ static void NetFrame(Game *g, float dt)
 
     sim.eventCount = 0;   /* events arrive with snapshots */
     NetClientResult r;
-    while ((r = NetClientPoll(&sim, g->netError, sizeof g->netError)) != NETC_NOTHING) {
+    /* at most a couple of seconds' worth per frame, so a host that never stops sending can't freeze us */
+    for (int k = 0; k < 64 && (r = NetClientPoll(&sim, g->netError, sizeof g->netError)) != NETC_NOTHING; k++) {
         if (r == NETC_WELCOME) {
             NewWorld(NetClientSeed());   /* the host's asteroid, made from the same seed */
             sim.rec = NULL;              /* the host records this game, for everyone */
