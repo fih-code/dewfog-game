@@ -74,13 +74,15 @@ A full bar lasts 24 minutes for air, 28 for water, 36 for warmth and 45 for food
 
 No server needed: one player's game is the host and the others join it.
 
-1. **Host:** choose **Online**, then **Host a game**. The screen shows your address (like `192.168.1.20`). Pick your soul, and friends can join from then on, even mid-game.
-2. **Friends:** choose **Online**, then **Join a game**, type the host's address and press Enter.
+1. **Host:** choose **Online**, then **Host a game**. The screen shows your address (like `192.168.1.20`) and a **join code** (like `BCDF-GHJK-LMNP-QRST`). Ctrl+C copies the code, so you can send it to your friends. Pick your soul, and friends can join from then on, even mid-game. The code stays on your screen while you play.
+2. **Friends:** choose **Online**, then **Join a game**, type the host's address and the join code (Ctrl+V pastes) and press Enter.
 3. Anyone can open the build menu and choose what the team builds, at any time. Online the game doesn't wait while the menu is open.
 
 - Up to 4 players. Everyone needs the same version of the game.
 - On the same home network (Wi-Fi) it works right away.
 - Over the internet, the host's router needs port **7777** (TCP) forwarded to the host's computer, and friends type the host's public address.
+- **The join code keeps strangers out.** Nobody can join without it, so only give it to people you want to play with. You get a new code each time you open the Online screen.
+- **Online play is encrypted** with keys made from the join code. Someone on the network in between can't read or change the game.
 - If the host quits, the game ends for everyone. If a friend leaves, everyone else keeps playing.
 - Address with a different port: `192.168.1.20:7800`.
 
@@ -96,7 +98,10 @@ make server                      # builds ./dewfog-server
 ./dewfog-server --port 7777 --seed 12345
 ```
 
-Players join it like any hosted game: **Online → Join a game**, then type the server's address. The server and
+The first time it runs, the server makes a **join code**, shows it, and keeps it in `join-code.txt` so it stays the
+same after a restart (`--code-file FILE` keeps it somewhere else). For a new code, delete that file and restart.
+
+Players join it like any hosted game: **Online → Join a game**, then type the server's address and join code. The server and
 every player's game must be built from the same source.
 
 **On Amazon (EC2):**
@@ -124,6 +129,7 @@ every player's game must be built from the same source.
 
    [Service]
    User=ubuntu
+   WorkingDirectory=/home/ubuntu
    ExecStart=/home/ubuntu/dewfog-server --port 7777
    Restart=always
 
@@ -131,6 +137,9 @@ every player's game must be built from the same source.
    WantedBy=multi-user.target
    ```
    Then `sudo systemctl enable --now dewfog`. See the log with `journalctl -u dewfog -f`.
+   The join code isn't written to the log; see it with `cat /home/ubuntu/join-code.txt`.
+
+(A service made before join codes needs the `WorkingDirectory` line added, so the server can keep its code there.)
 
 When you update the game, copy the new `dewfog-server` over, run `sudo systemctl restart dewfog`, and give
 everyone the new game build too. A server costs money while it's running, so stop the instance when you
@@ -425,6 +434,8 @@ Everyone:
 - `src/spark.c`: how the particles look: glowing little creatures in the same style as the players, each with its own shape and colour (drawing only, not part of the rules)
 - `src/glow.c`: the eyes, arms, wisps and soft light the players and particles share (drawing only)
 - `src/ground.c`: how the terrain looks: the rounded coast and its cliffs, crystals, boulders, craters, beacons and built blocks (drawing only; what is solid is still up to `src/world.c`)
+- `src/seal.c`: the join code, and the encryption made from it. The cryptography itself is
+  [Monocypher](https://monocypher.org) 4.0.3 (`vendor/monocypher`)
 - `src/ghost.c`: how the players look: glowing souls with big eyes, little arms and a wispy tail that streams behind them, each with its own colour and something to wear (drawing only, not part of the rules)
 - `src/keymap.c`: which keys do what for one player, Player 1 and Player 2, and which gamepad buttons do what, changed on the Controls screen and saved in `keys.cfg` (this computer only, not part of the rules)
 - `src/particles.c`: particle enemy types, stats and sprite textures

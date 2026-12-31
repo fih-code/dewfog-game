@@ -8,6 +8,7 @@
 #include "fx.h"
 #include "sfx.h"
 #include "net.h"
+#include "seal.h"
 #include "replay.h"
 #include "space.h"
 #include "ghost.h"
@@ -62,6 +63,7 @@ static char exportPath[512];   /* this game's export file, once it has one */
 static struct { int molecules, atoms, games; } saved;   /* everything in the exports folder */
 static char notice[200];       /* import result, shown on the start screen */
 static float noticeTimer;
+static char hostCode[CODE_TEXT];   /* hosting: the join code friends type */
 
 enum { NET_OFF, NET_HOST, NET_CLIENT };
 
@@ -77,6 +79,8 @@ typedef struct {
     int net;                  /* NET_OFF, NET_HOST or NET_CLIENT */
     int onlineChoice;         /* 0 host, 1 join */
     char address[64];         /* the host's address, typed when joining */
+    char code[32];            /* the host's join code, typed when joining */
+    int joinField;            /* joining: typing 0 the address, 1 the code */
     char netError[160];       /* why going online didn't work */
     bool knownActive[MAX_PLAYERS];   /* online: who we've already said hello to */
     bool synced;              /* client: had the first snapshot */
@@ -1259,6 +1263,7 @@ static void DrawHud(Game *g, int sw, int sh)
         for (int i = 0; i < MAX_PLAYERS; i++) online += sim.players[i].active;
         const char *who = TextFormat("%s:  %d player%s", g->net == NET_HOST ? "Hosting" : "Online", online, online == 1 ? "" : "s");
         DrawText(who, 16, 72 + g->players * 26, 18, ColorAlpha(MINT, 0.75f));
+        if (g->net == NET_HOST) DrawText(TextFormat("Join code:  %s", hostCode), 16, 94 + g->players * 26, 18, ColorAlpha(MINT, 0.75f));
     }
     NeedsDraw(&sim, 16, 44 + g->players * 26);
     if (g->bigMap) {
@@ -1553,38 +1558,59 @@ static void UpdateDrawMode(Game *g, int sw, int sh)
         g->picked[0] = g->picked[1] = false;
         g->netError[0] = 0;
         g->screen = *sel == 2 ? SCREEN_ONLINE : SCREEN_SELECT;
+        g->joinField = 0;
+        if (*sel == 2 && !CodeNew(hostCode))   /* a new code each time */
+            snprintf(g->netError, sizeof g->netError, "This computer couldn't make a safe join code, so it can't host.");
     }
 }
 
 /* ---------- online: host or join ---------- */
 
+/* One typed (or pasted) character for the address or the code. */
+static void TypeJoin(Game *g, int ch)
+{
+    bool letter = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-';
+    char *text = g->joinField ? g->code : g->address;
+    int len = (int)strlen(text), room = (int)(g->joinField ? sizeof g->code : sizeof g->address) - 1;
+    if (g->joinField && ch >= 'a' && ch <= 'z') ch -= 32;   /* codes are shown in capitals */
+    if (len < room && (letter || (!g->joinField && (ch == '.' || ch == ':')))) { text[len] = (char)ch; text[len + 1] = 0; }
+}
+
 static void UpdateDrawOnline(Game *g, int sw, int sh)
 {
+    static double copied = -10;   /* when the code was last copied */
     int *sel = &g->onlineChoice;
     bool back = PadB(g, -1);
     bool go = PadA(g, -1) || PadStart(g, -1) || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER);
 
-    if (*sel == 1) {   /* typing the host's address */
-        int ch, len = (int)strlen(g->address);
-        while ((ch = GetCharPressed()) != 0) {
-            bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '.' || ch == ':' || ch == '-';
-            if (ok && len < (int)sizeof g->address - 1) { g->address[len++] = (char)ch; g->address[len] = 0; }
+    bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+    if (*sel == 1) {   /* typing the host's address and code */
+        int ch;
+        while ((ch = GetCharPressed()) != 0) if (!ctrl) TypeJoin(g, ch);
+        if (ctrl && IsKeyPressed(KEY_V)) {
+            const char *paste = GetClipboardText();
+            for (int i = 0; paste && paste[i] && i < 200; i++) TypeJoin(g, (unsigned char)paste[i]);
         }
+        char *text = g->joinField ? g->code : g->address;
+        int len = (int)strlen(text);
         if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) {
-            if (len > 0) g->address[len - 1] = 0;
-            else if (IsKeyPressed(KEY_BACKSPACE)) back = true;
+            if (len > 0) text[len - 1] = 0;
+            else if (IsKeyPressed(KEY_BACKSPACE)) { if (g->joinField) g->joinField = 0; else back = true; }
         }
-        if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_LEFT)) *sel = 0;
+        if (IsKeyPressed(KEY_TAB)) g->joinField = !g->joinField;
+        if (IsKeyPressed(KEY_DOWN)) g->joinField = 1;
+        if (IsKeyPressed(KEY_UP)) g->joinField = 0;
+        if (IsKeyPressed(KEY_LEFT)) *sel = 0;
     } else {
         while (GetCharPressed() != 0) { }   /* ignore typing while "Host" is highlighted */
+        if (ctrl && IsKeyPressed(KEY_C) && hostCode[0]) { SetClipboardText(hostCode); copied = GetTime(); }
         if (IsKeyPressed(KEY_BACKSPACE)) back = true;
         if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_TAB)) *sel = 1;
     }
-    if (IsKeyPressed(KEY_TAB) && *sel == 1 && !g->address[0]) *sel = 0;
     int nav = PadNav(g, -1);
     if (nav) *sel = nav > 0 ? 1 : 0;
 
-    const int cardW = 360, cardH = 210, gap = 40;
+    const int cardW = 400, cardH = 270, gap = 40;
     int x0 = (sw - 2 * cardW - gap) / 2, y0 = sh / 2 - cardH / 2 - 60;
     Vector2 mouse = GetMousePosition();
 
@@ -1600,7 +1626,7 @@ static void UpdateDrawOnline(Game *g, int sw, int sh)
         Rectangle card = { (float)(x0 + i * (cardW + gap)), (float)y0, (float)cardW, (float)cardH };
         if (CheckCollisionPointRec(mouse, card)) {
             if (GetMouseDelta().x != 0 || GetMouseDelta().y != 0) *sel = i;
-            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { if (*sel == i) go = true; *sel = i; }
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { if (*sel == i && !(i == 1 && mouse.y > card.y + 74)) go = true; *sel = i; }   /* the lower part is for typing */
         }
         bool on = i == *sel;
         DrawRectangleRounded(card, 0.08f, 6, on ? (Color){ 26, 52, 56, 255 } : (Color){ 16, 30, 34, 255 });
@@ -1619,17 +1645,29 @@ static void UpdateDrawOnline(Game *g, int sw, int sh)
             }
             for (int k = 0; k < addrCount && k < 2; k++, y += 30)
                 DrawText(addrs[k], cx - MeasureText(addrs[k], 26) / 2, y, 26, MINT);
+            y = (int)card.y + 172;
+            const char *c = "and this join code:";
+            DrawText(c, cx - MeasureText(c, 18) / 2, y, 18, ColorAlpha(MIST, 0.75f));
+            DrawText(hostCode, cx - MeasureText(hostCode, 26) / 2, y + 26, 26, MINT);
+            const char *how = GetTime() - copied < 2 ? "Copied!" : "Ctrl+C copies the code";
+            DrawText(how, cx - MeasureText(how, 16) / 2, y + 60, 16, ColorAlpha(MIST, 0.55f));
         } else {
-            const char *a = "Type the address the host sees:";
-            DrawText(a, cx - MeasureText(a, 18) / 2, y, 18, ColorAlpha(MIST, 0.75f));
-            y += 30;
-            Rectangle box = { card.x + 30, (float)y, cardW - 60.0f, 40 };
-            DrawRectangleRounded(box, 0.2f, 6, (Color){ 7, 13, 16, 255 });
-            DrawRectangleRoundedLinesEx(box, 0.2f, 6, on ? 2 : 1, ColorAlpha(MINT, on ? 0.8f : 0.3f));
-            const char *text = g->address[0] ? g->address : (on ? "" : "192.168.1.20");
-            int tw = MeasureText(text, 24);
-            DrawText(text, (int)box.x + 12, (int)box.y + 8, 24, g->address[0] ? MIST : ColorAlpha(MIST, 0.25f));
-            if (on && fmodf((float)GetTime(), 1.0f) < 0.6f) DrawRectangle((int)box.x + 14 + tw, (int)box.y + 8, 3, 24, MINT);
+            for (int f = 0; f < 2; f++, y += 90) {
+                const char *a = f ? "...and the join code:" : "Type the address the host sees:";
+                DrawText(a, cx - MeasureText(a, 18) / 2, y, 18, ColorAlpha(MIST, 0.75f));
+                Rectangle box = { card.x + 30, y + 28.0f, cardW - 60.0f, 40 };
+                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, box)) g->joinField = f;
+                bool typing = on && g->joinField == f;
+                DrawRectangleRounded(box, 0.2f, 6, (Color){ 7, 13, 16, 255 });
+                DrawRectangleRoundedLinesEx(box, 0.2f, 6, typing ? 2 : 1, ColorAlpha(MINT, typing ? 0.8f : 0.3f));
+                const char *value = f ? g->code : g->address;
+                const char *text = value[0] ? value : typing ? "" : f ? "BCDF-GHJK-LMNP-QRST" : "192.168.1.20";
+                int fs = 24;
+                while (MeasureText(text, fs) > box.width - 30 && fs > 10) fs--;
+                DrawText(text, (int)box.x + 12, (int)box.y + 20 - fs / 2, fs, value[0] ? MIST : ColorAlpha(MIST, 0.25f));
+                if (typing && fmodf((float)GetTime(), 1.0f) < 0.6f)
+                    DrawRectangle((int)box.x + 14 + MeasureText(text, fs), (int)box.y + 8, 3, 24, MINT);
+            }
         }
     }
 
@@ -1643,13 +1681,21 @@ static void UpdateDrawOnline(Game *g, int sw, int sh)
     const char *l2 = TextFormat("Over the internet, the host's grown-up needs to open port %d on the router.", NET_PORT);
     DrawText(l2, (sw - MeasureText(l2, 18)) / 2, iy + 28, 18, ColorAlpha(MIST, 0.5f));
 
-    const char *hint = "Left/Right to choose    Enter to go    Backspace / B: back";
+    const char *hint = *sel == 1 ? "Up/Down: address or code    Ctrl+V: paste    Enter to go    Left: host instead    Backspace / B: back"
+                                 : "Left/Right to choose    Enter to go    Backspace / B: back";
     DrawText(hint, (sw - MeasureText(hint, 20)) / 2, sh - 44, 20, ColorAlpha(MINT, 0.63f));
     EndDrawing();
 
     if (back) { g->screen = SCREEN_MODE; g->netError[0] = 0; return; }
     if (go) {
-        if (*sel == 1 && !g->address[0]) { snprintf(g->netError, sizeof g->netError, "Type the host's address first."); return; }
+        char tidy[CODE_TEXT];
+        if (*sel == 0 && !hostCode[0]) return;   /* no safe code: the message says so */
+        if (*sel == 1 && !g->address[0]) { g->joinField = 0; snprintf(g->netError, sizeof g->netError, "Type the host's address first."); return; }
+        if (*sel == 1 && !CodeTidy(g->code, tidy)) {
+            snprintf(g->netError, sizeof g->netError, g->code[0] || g->joinField ? "The join code has 16 letters. The host can see it." : "Now type the join code.");
+            g->joinField = 1;
+            return;
+        }
         g->net = *sel == 0 ? NET_HOST : NET_CLIENT;
         g->netError[0] = 0;
         g->picked[0] = false;
@@ -1661,14 +1707,14 @@ static void UpdateDrawOnline(Game *g, int sw, int sh)
 static void GoOnline(Game *g)
 {
     if (g->net == NET_HOST) {
-        if (!NetHostStart(NET_PORT, worldSeed, g->netError, sizeof g->netError)) {
+        if (!NetHostStart(NET_PORT, worldSeed, hostCode, g->netError, sizeof g->netError)) {
             g->net = NET_OFF;
             g->screen = SCREEN_ONLINE;
             return;
         }
         StartPlay(g);
     } else {
-        if (!NetClientConnect(g->address, g->character[0], g->netError, sizeof g->netError)) {
+        if (!NetClientConnect(g->address, g->code, g->character[0], g->netError, sizeof g->netError)) {
             g->net = NET_OFF;
             g->screen = SCREEN_ONLINE;
             return;
@@ -1830,6 +1876,7 @@ static void ResetGame(Game *g)
     g->onlineChoice = keep.onlineChoice;
     memcpy(g->character, keep.character, sizeof g->character);
     memcpy(g->address, keep.address, sizeof g->address);
+    memcpy(g->code, keep.code, sizeof g->code);
     memcpy(g->netError, keep.netError, sizeof g->netError);
     g->pid[0] = g->pid[1] = -1;
     g->cam = (Camera2D){ .target = sim.spawn, .offset = { GetScreenWidth() / 2.0f, GetScreenHeight() / 2.0f }, .zoom = MAX_ZOOM };

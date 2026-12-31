@@ -3,6 +3,7 @@
 #include "replay.h"   /* DEWFOG_RULES: everyone online must play by the same rules */
 #include "raymath.h"
 #include "slime.h"
+#include "seal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -23,21 +24,27 @@
 /* ---------- wire format ----------
  * Every message: u32 length (of what follows), u8 type, payload.
  * Structs are sent as raw bytes, so both computers must run the same build of the
- * game; NET_VERSION mixes in the struct sizes so a mismatch is caught at hello. */
+ * game; NET_VERSION mixes in the struct sizes so a mismatch is caught at hello.
+ *
+ * Joining: HELLO (friend's greeting) -> GREET (host's greeting) -> from here on every
+ * message is sealed -> JOIN -> WELCOME, then INPUT one way and SNAPSHOT the other.
+ * REJECT carries one byte, a reason; it is only sent unsealed before the greetings. */
 
 #define NET_MAGIC    0x444e4c57u   /* "WLND" */
-#define NET_VERSION  (DEWFOG_RULES ^ 2u ^ ((unsigned)sizeof(Entity) << 8) ^ ((unsigned)sizeof(SimPlayer) << 16) \
+#define NET_VERSION  (DEWFOG_RULES ^ 3u ^ ((unsigned)sizeof(Entity) << 8) ^ ((unsigned)sizeof(SimPlayer) << 16) \
                         ^ ((unsigned)sizeof(Shot) << 4) ^ ((unsigned)sizeof(Lab) << 20) ^ ((unsigned)sizeof(SimEvent) << 24))
 
-enum { MSG_HELLO = 1, MSG_WELCOME, MSG_REJECT, MSG_INPUT, MSG_SNAPSHOT };
+enum { MSG_HELLO = 1, MSG_WELCOME, MSG_REJECT, MSG_INPUT, MSG_SNAPSHOT, MSG_GREET, MSG_JOIN };
+enum { NO_VERSION = 1, NO_CODE, NO_ROOM };   /* why someone can't join */
 
 #define IN_CAP        (64 * 1024)
 #define OUT_CAP       (256 * 1024)
 #define BACKLOG_SKIP  (64 * 1024)   /* skip snapshots for a client this far behind */
 #define SNAP_INTERVAL (1.0f / 30.0f)
 #define MAX_QUEUED    255
-#define MAX_MSG       (60 * 1024)
+#define MAX_MSG       (60 * 1024)   /* before sealing */
 #define HELLO_WAIT    5.0    /* seconds a new connection gets to say hello, so strangers can't sit on the places */
+#define ANSWER_WAIT   10.0   /* seconds a host gets to answer us */
 #define SILENCE_MAX   60.0   /* a game sends input every frame: this long without any means it's gone */
 
 /* Inputs are numbered so the client knows which ones a snapshot already includes. */
@@ -60,6 +67,8 @@ typedef struct {
     int queued;
     unsigned appliedSeq;     /* newest input the sim has used, told back in snapshots */
     bool rejected;           /* told why it can't join: close once that is sent */
+    bool sealed;             /* the greetings are done: everything is encrypted from here on */
+    SealKey sending, receiving;
     double heard;            /* host: when it connected, or last sent something valid */
 } Conn;
 
@@ -82,17 +91,21 @@ static void ConnClose(Conn *c)
     if (c->fd >= 0) close(c->fd);
     c->fd = -1;
     c->used = false;
+    SealForget(&c->sending, sizeof c->sending);
+    SealForget(&c->receiving, sizeof c->receiving);
 }
 
 /* Queue a message. Returns false if the connection's buffer is full. */
 static bool ConnQueue(Conn *c, int type, const void *data, int len)
 {
-    if (c->outLen + 5 + len > OUT_CAP) return false;
-    unsigned n = (unsigned)len + 1;
+    int extra = c->sealed ? SEAL_EXTRA : 0;
+    if (c->outLen + 5 + len + extra > OUT_CAP) return false;
+    unsigned n = (unsigned)(len + 1 + extra);
     memcpy(c->out + c->outLen, &n, 4);
     c->out[c->outLen + 4] = (unsigned char)type;
     if (len) memcpy(c->out + c->outLen + 5, data, (size_t)len);
-    c->outLen += 5 + len;
+    if (c->sealed) Seal(&c->sending, c->out + c->outLen + 4, len + 1);   /* the type too */
+    c->outLen += 5 + len + extra;
     return true;
 }
 
@@ -120,18 +133,23 @@ static bool ConnRead(Conn *c)
     }
 }
 
-/* Take the next whole message, if there is one. Returns its type, 0 if none, -1 if garbage.
-   `*data` stays valid until ConnConsume. */
+/* Take the next whole message, if there is one, and open it if it's sealed. Returns its
+   type, 0 if none, -1 if garbage or tampered with. `*data` stays valid until ConnConsume,
+   which must come before the next ConnNext. */
 static int ConnNext(Conn *c, const unsigned char **data, int *len)
 {
     if (c->inLen < 5) return 0;
     unsigned n;
     memcpy(&n, c->in, 4);
-    if (n < 1 || n > MAX_MSG) return -1;
+    if (n < 1 || n > MAX_MSG + SEAL_EXTRA) return -1;
     if ((unsigned)c->inLen < 4 + n) return 0;
+    if (c->sealed) {
+        if (n < 1 + SEAL_EXTRA || !Unseal(&c->receiving, c->in + 4, (int)n)) return -1;
+        n -= SEAL_EXTRA;
+    }
     *data = c->in + 5;
     *len = (int)n - 1;
-    return c->in[4];
+    return c->in[4] ? c->in[4] : -1;
 }
 
 static void ConnConsume(Conn *c)
@@ -142,8 +160,10 @@ static void ConnConsume(Conn *c)
     c->inLen -= 4 + (int)n;
 }
 
-typedef struct { unsigned magic, version; int character; } Hello;
-typedef struct { unsigned magic, version, seed; int player; } Welcome;
+typedef struct { unsigned magic, version; Greeting greeting; } Hello;
+typedef struct { unsigned magic, version; int character; } OldHello;   /* before join codes */
+typedef struct { int character; } Join;
+typedef struct { unsigned seed; int player; } Welcome;
 
 /* ---------- snapshots ---------- */
 
@@ -340,15 +360,18 @@ static struct {
     bool on;
     int listenFd;
     unsigned seed;
+    unsigned char codeKey[SEAL_KEY];
     Conn conns[MAX_PLAYERS];
     SimEvent queued[MAX_QUEUED];
     int queuedCount;
     float sendTimer;
 } host = { .listenFd = -1 };
 
-bool NetHostStart(int port, unsigned worldSeed, char *err, int errLen)
+bool NetHostStart(int port, unsigned worldSeed, const char *code, char *err, int errLen)
 {
     NetHostStop();
+    char tidy[CODE_TEXT];
+    if (!CodeTidy(code, tidy)) { snprintf(err, (size_t)errLen, "Could not make a join code."); return false; }
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { snprintf(err, (size_t)errLen, "Could not open a network socket."); return false; }
     int one = 1;
@@ -363,6 +386,7 @@ bool NetHostStart(int port, unsigned worldSeed, char *err, int errLen)
     host.on = true;
     host.listenFd = fd;
     host.seed = worldSeed;
+    SealCodeKey(tidy, host.codeKey);
     host.queuedCount = 0;
     host.sendTimer = 0;
     for (int i = 0; i < MAX_PLAYERS; i++) host.conns[i] = (Conn){ .fd = -1, .player = -1 };
@@ -376,6 +400,7 @@ void NetHostStop(void)
     close(host.listenFd);
     host.listenFd = -1;
     host.on = false;
+    SealForget(host.codeKey, sizeof host.codeKey);
 }
 
 int NetHostClientCount(void)
@@ -391,30 +416,43 @@ static void HostDrop(Sim *s, Conn *c)
     ConnClose(c);
 }
 
+static void HostReject(Conn *c, unsigned char why)
+{
+    ConnQueue(c, MSG_REJECT, &why, 1);
+    c->rejected = true;
+}
+
 static void HostHandle(Sim *s, Conn *c, int type, const unsigned char *data, int len)
 {
     if (c->rejected) return;   /* on its way out */
-    if (type == MSG_HELLO && !c->welcomed && len == (int)sizeof(Hello)) {
+    if (type == MSG_HELLO && !c->sealed && len == (int)sizeof(OldHello)) {
+        /* a game from before join codes: tell it in the way it understands */
+        const char *why = "Your game is a different version from the host's. Use the same version on both computers.";
+        ConnQueue(c, MSG_REJECT, why, (int)strlen(why) + 1);
+        c->rejected = true;
+    } else if (type == MSG_HELLO && !c->sealed && len == (int)sizeof(Hello)) {
         Hello h;
         memcpy(&h, data, sizeof h);
-        if (h.magic != NET_MAGIC || h.version != NET_VERSION) {
-            const char *why = "Your game is a different version from the host's. Use the same version on both computers.";
-            ConnQueue(c, MSG_REJECT, why, (int)strlen(why) + 1);
-            c->rejected = true;
-            return;
-        }
-        int character = h.character >= 0 && h.character < CHARACTER_COUNT ? h.character : 0;
-        int id = SimAddPlayer(s, character);
-        if (id < 0) {
-            const char *why = "That game is full (4 players).";
-            ConnQueue(c, MSG_REJECT, why, (int)strlen(why) + 1);
-            c->rejected = true;
-            return;
-        }
+        if (h.magic != NET_MAGIC || h.version != NET_VERSION) { HostReject(c, NO_VERSION); return; }
+        if (!GreetingCheck(host.codeKey, false, NULL, NET_VERSION, &h.greeting)) { HostReject(c, NO_CODE); return; }
+        Handshake hs;
+        Greeting mine;
+        if (!HandshakeStart(&hs, host.codeKey)) { HostReject(c, NO_CODE); return; }
+        GreetingMake(&hs, true, &h.greeting, NET_VERSION, &mine);
+        ConnQueue(c, MSG_GREET, &mine, sizeof mine);
+        if (!HandshakeFinish(&hs, true, &h.greeting, &mine, &c->sending, &c->receiving)) { HostReject(c, NO_CODE); return; }
+        c->sealed = true;
+    } else if (type == MSG_JOIN && c->sealed && !c->welcomed && len == (int)sizeof(Join)) {
+        /* sealed with the new keys, so it really is someone who knows the code, here and now
+           (a copy of an old HELLO gets no further than the greeting) */
+        Join j;
+        memcpy(&j, data, sizeof j);
+        int id = SimAddPlayer(s, FixKind(j.character, CHARACTER_COUNT));
+        if (id < 0) { HostReject(c, NO_ROOM); return; }
         c->player = id;
         c->welcomed = true;
         c->heard = Now();
-        Welcome w = { NET_MAGIC, NET_VERSION, host.seed, id };
+        Welcome w = { host.seed, id };
         ConnQueue(c, MSG_WELCOME, &w, sizeof w);
     } else if (type == MSG_INPUT && c->welcomed && len == (int)sizeof(InputMsg)) {
         InputMsg m;
@@ -585,6 +623,9 @@ static struct {
     bool on, connecting, welcomed;
     Conn conn;
     double connectStarted;
+    unsigned char codeKey[SEAL_KEY];
+    Handshake shake;
+    Greeting greeting;       /* what we sent */
     int character;
     unsigned seed;
     int player;
@@ -602,7 +643,7 @@ static struct {
     Vector2 smooth;       /* leftover correction, faded out so fixes don't jump */
 } cl = { .conn = { .fd = -1 } };
 
-bool NetClientConnect(const char *address, int character, char *err, int errLen)
+bool NetClientConnect(const char *address, const char *code, int character, char *err, int errLen)
 {
     NetClientStop();
     char hostName[128];
@@ -612,6 +653,11 @@ bool NetClientConnect(const char *address, int character, char *err, int errLen)
     if (colon) { *colon = 0; port = atoi(colon + 1); }
     if (!hostName[0] || port <= 0 || port > 65535) {
         snprintf(err, (size_t)errLen, "Type the host's address, like 192.168.1.20");
+        return false;
+    }
+    char tidy[CODE_TEXT];
+    if (!CodeTidy(code, tidy)) {
+        snprintf(err, (size_t)errLen, "The join code has %d letters, like BCDF-GHJK-LMNP-QRST.", CODE_LEN);
         return false;
     }
 
@@ -632,6 +678,7 @@ bool NetClientConnect(const char *address, int character, char *err, int errLen)
         snprintf(err, (size_t)errLen, "Couldn't reach %s.", address);
         return false;
     }
+    SealCodeKey(tidy, cl.codeKey);
     cl.on = true;
     cl.connecting = true;
     cl.welcomed = false;
@@ -648,6 +695,8 @@ void NetClientStop(void)
 {
     if (!cl.on) return;
     ConnClose(&cl.conn);
+    SealForget(cl.codeKey, sizeof cl.codeKey);
+    SealForget(&cl.shake, sizeof cl.shake);
     cl.on = cl.connecting = cl.welcomed = false;
 }
 
@@ -795,6 +844,13 @@ void NetClientInterpolate(Sim *s, float dt)
     for (int i = 0; i < MAX_SHOTS; i++)   if (s->shots[i].alive)     s->shots[i].pos     = Vector2Lerp(cl.fromS[i], cl.toS[i], cl.blend);
 }
 
+static NetClientResult ClientFail(char *err, int errLen, const char *why)
+{
+    snprintf(err, (size_t)errLen, "%s", why);
+    NetClientStop();
+    return NETC_FAILED;
+}
+
 NetClientResult NetClientPoll(Sim *s, char *err, int errLen)
 {
     if (!cl.on) return NETC_NOTHING;
@@ -820,7 +876,10 @@ NetClientResult NetClientPoll(Sim *s, char *err, int errLen)
             return NETC_FAILED;
         }
         cl.connecting = false;
-        Hello h = { NET_MAGIC, NET_VERSION, cl.character };
+        cl.connectStarted = Now();
+        if (!HandshakeStart(&cl.shake, cl.codeKey)) return ClientFail(err, errLen, "This computer couldn't make a safe key.");
+        GreetingMake(&cl.shake, false, NULL, NET_VERSION, &cl.greeting);
+        Hello h = { NET_MAGIC, NET_VERSION, cl.greeting };
         ConnQueue(c, MSG_HELLO, &h, sizeof h);
     }
 
@@ -828,21 +887,31 @@ NetClientResult NetClientPoll(Sim *s, char *err, int errLen)
     const unsigned char *data;
     int len, type;
     while ((type = ConnNext(c, &data, &len)) > 0) {
-        if (type == MSG_REJECT) {
-            snprintf(err, (size_t)errLen, "%.*s", len, (const char *)data);
-            for (char *p = err; *p; p++) if (*p < 32 || *p > 126) *p = '?';   /* plain text only */
-            NetClientStop();
-            return NETC_FAILED;
+        if (type == MSG_REJECT && !cl.welcomed) {
+            int why = len == 1 ? data[0] : NO_VERSION;   /* our own words, never text from the other computer */
+            return ClientFail(err, errLen, why == NO_CODE ? "That join code isn't right. Check it with the host and try again."
+                                         : why == NO_ROOM ? "That game is full (4 players)."
+                                         : "Your game is a different version from the host's. Use the same version on both computers.");
         }
-        if (type == MSG_WELCOME && !cl.welcomed && len == (int)sizeof(Welcome)) {
+        if (type == MSG_GREET && !c->sealed && len == (int)sizeof(Greeting)) {
+            Greeting g;
+            memcpy(&g, data, sizeof g);
+            ConnConsume(c);
+            if (!GreetingCheck(cl.codeKey, true, &cl.greeting, NET_VERSION, &g) ||   /* does the host know the code too? */
+                !HandshakeFinish(&cl.shake, false, &cl.greeting, &g, &c->sending, &c->receiving))
+                return ClientFail(err, errLen, "That computer doesn't know the join code, so it isn't your friend's game.");
+            c->sealed = true;
+            Join j = { cl.character };
+            ConnQueue(c, MSG_JOIN, &j, sizeof j);
+            ConnFlush(c);
+            continue;
+        }
+        if (type == MSG_WELCOME && c->sealed && !cl.welcomed && len == (int)sizeof(Welcome)) {
             Welcome w;
             memcpy(&w, data, sizeof w);
             ConnConsume(c);
-            if (w.magic != NET_MAGIC || w.version != NET_VERSION || w.player < 0 || w.player >= MAX_PLAYERS) {
-                snprintf(err, (size_t)errLen, "That computer's answer made no sense. Is it really hosting Dewfog?");
-                NetClientStop();
-                return NETC_FAILED;
-            }
+            if (w.player < 0 || w.player >= MAX_PLAYERS)
+                return ClientFail(err, errLen, "That computer's answer made no sense. Is it really hosting Dewfog?");
             cl.welcomed = true;
             cl.seed = w.seed;
             cl.player = w.player;
@@ -857,9 +926,11 @@ NetClientResult NetClientPoll(Sim *s, char *err, int errLen)
     }
     if (type < 0 || !alive) {
         bool wasIn = cl.welcomed;
-        snprintf(err, (size_t)errLen, wasIn ? "The host left the game." : "The host closed the connection.");
+        snprintf(err, (size_t)errLen, wasIn ? (type < 0 ? "The connection was disturbed." : "The host left the game.") : "The host closed the connection.");
         NetClientStop();
         return wasIn ? NETC_LOST : NETC_FAILED;
     }
+    if (!cl.welcomed && Now() - cl.connectStarted > ANSWER_WAIT)
+        return ClientFail(err, errLen, "The host didn't answer. It may have an older version of the game.");
     return NETC_NOTHING;
 }

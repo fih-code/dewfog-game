@@ -2,14 +2,14 @@
 CC      ?= gcc
 CFLAGS  ?= -std=gnu11 -Wall -Wextra -O2 -g
 GEN     := build/gen
-CFLAGS  += -Ivendor/raylib/include -I$(GEN)
+CFLAGS  += -Ivendor/raylib/include -Ivendor/monocypher -I$(GEN)
 # Replays must come out the same on every computer: no fused multiply-add.
 CFLAGS  += -ffp-contract=off
 LDLIBS  := vendor/raylib/lib/libraylib.a -lm -lpthread -ldl -lrt
 
 TOOLS := src/server.c src/verify.c src/portraits.c
 SRC := $(filter-out $(TOOLS),$(wildcard src/*.c))
-OBJ := $(SRC:src/%.c=build/%.o)
+OBJ := $(SRC:src/%.c=build/%.o) build/monocypher.o
 
 game: $(OBJ)
 	$(CC) $(OBJ) -o $@ $(LDLIBS)
@@ -21,7 +21,7 @@ dewfog-server: $(SERVER_OBJ)
 server: dewfog-server
 
 # Replay checker, for dewfog.com: dewfog-verify FILE...
-VERIFY_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o build/ghost.o build/spark.o build/glow.o build/ground.o build/keymap.o build/menu.o build/net.o,$(OBJ)) build/verify.o
+VERIFY_OBJ := $(filter-out build/main.o build/fx.o build/sfx.o build/space.o build/ghost.o build/spark.o build/glow.o build/ground.o build/keymap.o build/menu.o build/net.o build/seal.o build/monocypher.o,$(OBJ)) build/verify.o
 # A copy of every checker ever built is kept in checkers/, named by its rules, so
 # exports made before a rules change can still be checked (web/serve.py picks the right one).
 dewfog-verify: $(VERIFY_OBJ)
@@ -53,6 +53,10 @@ $(GEN)/rules.h: $(RULES_SRC)
 build/replay.o build/net.o build/main.o build/server.o build/verify.o: $(GEN)/rules.h
 
 build/%.o: src/%.c $(wildcard src/*.h) | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# The encryption for online play (see src/seal.c).
+build/monocypher.o: vendor/monocypher/monocypher.c vendor/monocypher/monocypher.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build:

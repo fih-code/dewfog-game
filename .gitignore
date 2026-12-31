@@ -15,3 +15,6 @@ __pycache__/
 
 # Your own key settings from the Controls screen
 keys.cfg
+
+# The dedicated server's join code: a secret
+join-code.txt

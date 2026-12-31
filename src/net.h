@@ -9,6 +9,9 @@
  * client copies the snapshot into its own Sim and draws it, so the drawing
  * code doesn't care where the game is running.
  *
+ * Nobody gets in without the host's join code, and everything after the greeting is
+ * encrypted with keys made from it (seal.c).
+ *
  * Offline games never touch this module. */
 
 #include "sim.h"
@@ -18,7 +21,8 @@
 
 /* ---------- host ---------- */
 
-bool NetHostStart(int port, unsigned worldSeed, char *err, int errLen);
+/* `code`: the join code friends must type, from CodeNew or CodeTidy (seal.h). */
+bool NetHostStart(int port, unsigned worldSeed, const char *code, char *err, int errLen);
 void NetHostStop(void);
 /* Accept new players, read their input, notice who left. Adds/removes sim players. */
 void NetHostPoll(Sim *s);
@@ -42,8 +46,8 @@ typedef enum {
     NETC_LOST,        /* the host went away */
 } NetClientResult;
 
-/* Start connecting to "address" or "address:port". */
-bool NetClientConnect(const char *address, int character, char *err, int errLen);
+/* Start connecting to "address" or "address:port", with the join code the host shows. */
+bool NetClientConnect(const char *address, const char *code, int character, char *err, int errLen);
 void NetClientStop(void);
 bool NetClientConnected(void);   /* welcomed by the host */
 /* Read what the host sent. Copies snapshots into `s` and appends events to s->events
